@@ -195,11 +195,11 @@ def build_login_view(
         primary_btn.disabled = active
         page.update()
 
-    def run_async(coro):
+    def run_async(coro_fn):
         if hasattr(page, "run_task"):
-            page.run_task(coro)
+            page.run_task(coro_fn)
         else:
-            asyncio.create_task(coro())
+            asyncio.create_task(coro_fn())
 
     async def handle_pin_unlock():
         pin = state["pin"]
@@ -258,7 +258,7 @@ def build_login_view(
         mode = state["mode"]
         pin = state["pin"]
         if mode == "pin_unlock":
-            run_async(lambda: handle_pin_unlock())
+            run_async(handle_pin_unlock)
         elif mode == "pin_create":
             state["pending_pin"] = pin
             state["pin"] = ""
@@ -267,7 +267,7 @@ def build_login_view(
             render()
         elif mode == "pin_confirm":
             if pin == state["pending_pin"]:
-                run_async(lambda: handle_pin_save())
+                run_async(handle_pin_save)
             else:
                 state["pin"] = ""
                 state["pending_pin"] = ""
@@ -352,7 +352,7 @@ def build_login_view(
             page.update()
 
     def on_password_submit(e=None):
-        run_async(lambda: handle_password_submit())
+        run_async(handle_password_submit)
 
     def switch_to_password(e=None):
         if state["busy"]:
