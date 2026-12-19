@@ -109,7 +109,9 @@ def test_android_installer_extension_and_jni_override_configured():
 
     assert project["tool"]["flet"]["android"]["dependencies"] == ["passguard-apk-installer"]
     assert project["tool"]["flet"]["android"]["dev_packages"]["passguard-apk-installer"] == "extensions/passguard_apk_installer"
-    assert project["tool"]["flet"]["flutter"]["pubspec"]["dependency_overrides"]["shared_preferences_android"] == "2.4.28"
+    overrides = project["tool"]["flet"]["flutter"]["pubspec"]["dependency_overrides"]
+    assert overrides["jni"] == "1.3.0"
+    assert overrides["jni_flutter"] == "1.1.1"
 
     ext_root = PROJECT_ROOT / "extensions" / "passguard_apk_installer" / "src" / "flutter" / "passguard_apk_installer"
     assert (ext_root / "pubspec.yaml").exists()

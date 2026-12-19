@@ -20,7 +20,8 @@ dependencies = ["passguard-apk-installer"]
 "android.permission.REQUEST_INSTALL_PACKAGES" = true
 
 [tool.flet.flutter.pubspec.dependency_overrides]
-shared_preferences_android = "2.4.28"
+jni = "1.3.0"
+jni_flutter = "1.1.1"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

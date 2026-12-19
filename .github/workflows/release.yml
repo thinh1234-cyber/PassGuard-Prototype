@@ -193,8 +193,24 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.release_tag.outputs.tag }}
         run: |
+          {
+            echo "## Downloads"
+            echo ""
+            echo "### Windows"
+            echo "- \`PassGuardPrototype-windows-x64.exe\` — single-file executable (supports in-app update & auto-restart)."
+            echo ""
+            echo "### Android"
+            echo "- \`PassGuardPrototype-android-arm64-v8a.apk\` — APK for arm64-v8a devices (supports in-app download, SHA-256 verification & native Package Installer)."
+            echo ""
+            echo "### Verification (\`SHA256SUMS.txt\`)"
+            echo '```text'
+            cat dist-release/SHA256SUMS.txt
+            echo '```'
+          } > release-notes.md
+
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist-release/* --clobber
+            gh release edit "$TAG" --title "PassGuard Prototype $TAG" --notes-file release-notes.md
           else
-            gh release create "$TAG" dist-release/* --title "PassGuard Prototype $TAG" --generate-notes
+            gh release create "$TAG" dist-release/* --title "PassGuard Prototype $TAG" --notes-file release-notes.md
           fi
