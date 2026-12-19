@@ -106,12 +106,13 @@ $arguments = @(
     "--file-version", $fileVersion,
     "--company-name", "Nguyen Thinh - Kyle",
     "--file-description", "Offline encrypted password vault",
+    "--icon", "assets/icon.png",
+    "--add-data", "assets;assets",
     "--hidden-import", "pydantic",
     "--hidden-import", "cryptography",
     "--hidden-import", "argon2",
     "--hidden-import", "argon2.low_level",
     "--hidden-import", "certifi",
-    "--collect-data", "certifi",
     "-y"
 )
 
