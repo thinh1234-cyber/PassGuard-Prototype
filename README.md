@@ -4,7 +4,7 @@
 
 > Password manager offline-first cho vault cá nhân được mã hóa cục bộ.
 
-Phiên bản 3.0.1 | Python 3.12 | Flet UI | Local encrypted storage
+Phiên bản 3.2.1 | Python 3.12 | Flet UI | Local encrypted storage
 
 [Tính năng](#tính-năng) | [Cài đặt](#cài-đặt) | [Build Android](#build-android-apk) | [Build Windows](#build-windows-exe) | [Bảo mật](#bảo-mật) | [Kiến trúc](#kiến-trúc)
 

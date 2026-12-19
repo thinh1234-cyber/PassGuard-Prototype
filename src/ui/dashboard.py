@@ -12,6 +12,15 @@ import flet as ft
 
 from src.models import Account, Entry, Vault
 from src.passwords import generate_password
+from src.ui.components import avatar_badge, build_confirm_dialog
+from src.ui.theme import (
+    COLORS,
+    ICONS,
+    LIGHT_TOKENS,
+    MONO_FONT,
+    get_tokens,
+    tokens_to_legacy_palette,
+)
 from src.update_checker import check_for_update_auto, github_releases_url
 from src.updater import (
     UpdateCancelledError,
@@ -23,61 +32,16 @@ from src.updater import (
 from src.version import APP_VERSION
 
 
-COLORS = getattr(ft, "Colors", None) or getattr(ft, "colors")
-ICONS = getattr(ft, "Icons", None) or getattr(ft, "icons")
-
-DARK_PALETTE = {
-    "BG": "#12131b",
-    "SHELL": "#151720",
-    "SIDEBAR": "#0d0e16",
-    "SURFACE": "#1a1b23",
-    "SURFACE_LOW": "#1f1f27",
-    "SURFACE_HIGH": "#292932",
-    "SURFACE_HIGHEST": "#34343d",
-    "TEXT": "#e3e1ed",
-    "MUTED": "#c6c5d7",
-    "OUTLINE": "#454655",
-    "BORDER": "#242632",
-    "PRIMARY": "#bec2ff",
-    "PRIMARY_CONTAINER": "#5865f2",
-    "ON_PRIMARY": "#000da4",
-    "SUCCESS": "#4edea3",
-    "ERROR": "#ffb4ab",
-    "WARNING_BG": "#22191b",
-    "WARNING_BORDER": "#4a2c31",
-}
-
-LIGHT_PALETTE = {
-    "BG": "#f6f7fb",
-    "SHELL": "#ffffff",
-    "SIDEBAR": "#eef1f8",
-    "SURFACE": "#ffffff",
-    "SURFACE_LOW": "#f1f3f9",
-    "SURFACE_HIGH": "#e7eaf4",
-    "SURFACE_HIGHEST": "#dce1ef",
-    "TEXT": "#171923",
-    "MUTED": "#596174",
-    "OUTLINE": "#ccd2e0",
-    "BORDER": "#d9deea",
-    "PRIMARY": "#3f4cda",
-    "PRIMARY_CONTAINER": "#5865f2",
-    "ON_PRIMARY": "#ffffff",
-    "SUCCESS": "#00865c",
-    "ERROR": "#b3261e",
-    "WARNING_BG": "#fff3f1",
-    "WARNING_BORDER": "#ffd7d2",
-}
-
 BG = SURFACE = SURFACE_LOW = SURFACE_HIGH = SURFACE_HIGHEST = TEXT = MUTED = OUTLINE = PRIMARY = PRIMARY_CONTAINER = ON_PRIMARY = SUCCESS = ERROR = "#000000"
-SHELL = SIDEBAR = BORDER = WARNING_BG = WARNING_BORDER = "#000000"
+SHELL = SIDEBAR = BORDER = WARNING_BG = WARNING_BORDER = ACCENT_SOFT = "#000000"
 
 
-def apply_palette(mode="dark"):
-    palette = LIGHT_PALETTE if mode == "light" else DARK_PALETTE
-    globals().update(palette)
+def apply_palette(mode="light"):
+    tokens = get_tokens(mode)
+    globals().update(tokens_to_legacy_palette(tokens))
 
 
-apply_palette("dark")
+apply_palette("light")
 
 
 def padding_symmetric(horizontal=0, vertical=0):
@@ -163,7 +127,13 @@ class Dashboard(ft.Container):
         on_import_vault_payload=None,
         on_verify_backups=None,
         on_shutdown=None,
+        initial_theme="light",
+        on_theme_change=None,
     ):
+        self.ui_theme = initial_theme if initial_theme in ("light", "dark") else "light"
+        self.on_theme_change = on_theme_change
+        self.tokens = get_tokens(self.ui_theme)
+        apply_palette(self.ui_theme)
         super().__init__(expand=True, bgcolor=BG)
         self.vault = vault
         self.vault_filepath = vault_filepath
@@ -188,12 +158,13 @@ class Dashboard(ft.Container):
         self.idle_lock_timer = None
         self.search_timer = None
         self.is_mobile = False
-        self.ui_theme = "dark"
         self.is_dirty = False
         self.is_busy = False
         self.busy_message = ""
         self.idle_lock_seconds = int(os.environ.get("LUUPASS_IDLE_LOCK_SECONDS", "300"))
         self._layout_initialized = False
+        self._entry_list_view = None
+        self._dirty_badge_control = None
 
         self.export_picker = self.create_file_picker(self.export_result)
         self.export_folder_picker = self.create_file_picker(self.export_folder_result)
@@ -390,6 +361,11 @@ class Dashboard(ft.Container):
     def mark_dirty(self):
         self.is_dirty = True
         self.record_activity()
+        badge = self._dirty_badge_control
+        if badge is not None and not badge.visible:
+            badge.visible = True
+            if getattr(badge, "page", None):
+                badge.update()
 
     def revert_dirty_entry(self):
         if not self.is_dirty or not self.selected_entry:
@@ -493,17 +469,7 @@ class Dashboard(ft.Container):
         return matches
 
     def get_offline_favicon(self, title, size=44):
-        letter = title[0].upper() if title else "?"
-        palette = ["#5865f2", "#6f00be", "#00865c", "#34343d", "#3f4cda", "#005236"]
-        color_idx = int(hashlib.md5((title or "").encode("utf-8")).hexdigest(), 16) % len(palette)
-        return ft.Container(
-            width=size,
-            height=size,
-            border_radius=8,
-            bgcolor=palette[color_idx],
-            alignment=alignment_center(),
-            content=ft.Text(letter, color=ON_PRIMARY, size=18, weight=ft.FontWeight.BOLD),
-        )
+        return avatar_badge(title, size=size, font_size=18 if size >= 44 else 15)
 
     def text_button(self, label, icon, on_click, selected=False):
         return ft.Container(
@@ -629,8 +595,8 @@ class Dashboard(ft.Container):
         selected = self.selected_entry == entry and not self.show_settings
         return ft.Container(
             height=76,
-            border_radius=8,
-            bgcolor=SURFACE_HIGH if selected else SURFACE,
+            border_radius=10,
+            bgcolor=ACCENT_SOFT if selected else SURFACE,
             border=border_all(1, PRIMARY if selected else BORDER),
             padding=padding_only(left=12, right=12, top=10, bottom=10),
             on_click=lambda e, entry=entry: self.select_entry(entry),
@@ -653,17 +619,37 @@ class Dashboard(ft.Container):
             ),
         )
 
-    def build_list_panel(self, mobile=False):
+    def _entry_list_controls(self):
         entries = self.filtered_entries()
         list_controls = [self.build_entry_tile(entry) for entry in entries]
         if not list_controls:
             list_controls = [
                 ft.Container(
-                    expand=True,
+                    height=180,
                     alignment=alignment_center(),
-                    content=ft.Text("No matching items", color=MUTED),
+                    content=ft.Text("No matching items", color=MUTED, size=14),
                 )
             ]
+        return list_controls
+
+    def _update_entry_list_only(self):
+        list_view = self._entry_list_view
+        if list_view is not None and getattr(list_view, "page", None):
+            list_view.controls = self._entry_list_controls()
+            list_view.update()
+            return
+        self.refresh()
+
+    def build_list_panel(self, mobile=False):
+        list_controls = self._entry_list_controls()
+        self._entry_list_view = ft.ListView(
+            list_controls,
+            spacing=8,
+            item_extent=84,
+            cache_extent=672,
+            padding=padding_only(top=6),
+            expand=True,
+        )
 
         header = ft.Column(
             [
@@ -697,7 +683,7 @@ class Dashboard(ft.Container):
                     header,
                     ft.Container(
                         expand=True,
-                        content=ft.ListView(list_controls, spacing=8, item_extent=84, cache_extent=672, padding=padding_only(top=6), expand=True),
+                        content=self._entry_list_view,
                     ),
                 ],
                 expand=True,
@@ -853,12 +839,14 @@ class Dashboard(ft.Container):
             spacing=14,
         )
         dirty_indicator = ft.Container(
+            visible=self.is_dirty,
             padding=padding_symmetric(horizontal=10, vertical=6),
             border_radius=999,
             bgcolor=WARNING_BG,
             border=border_all(1, WARNING_BORDER),
             content=ft.Text("Unsaved changes", color=ERROR, size=12, weight=ft.FontWeight.W_600),
-        ) if self.is_dirty else ft.Container()
+        )
+        self._dirty_badge_control = dirty_indicator
 
         return ft.Container(
             expand=True,
@@ -892,7 +880,7 @@ class Dashboard(ft.Container):
         )
 
     def build_account_card(self, entry, account, index):
-        username_field = self.styled_text_field("Username / Email", account.username, lambda e: self.update_account_field(account, "username", e.control.value), expand=True)
+        username_field = self.styled_text_field("Username / Email", account.username, lambda e: self.update_account_field(account, "username", e.control.value), expand=True, monospace=True)
         password_field = self.styled_text_field(
             "Password",
             account.password,
@@ -900,6 +888,7 @@ class Dashboard(ft.Container):
             password=True,
             can_reveal_password=True,
             expand=True,
+            monospace=True,
         )
 
         async def copy_username(e):
@@ -1408,7 +1397,7 @@ class Dashboard(ft.Container):
         dialog_holder[0] = dialog
         self.show_dialog(dialog)
 
-    def styled_text_field(self, label, value, on_change, expand=False, multiline=False, min_lines=None, password=False, can_reveal_password=False):
+    def styled_text_field(self, label, value, on_change, expand=False, multiline=False, min_lines=None, password=False, can_reveal_password=False, monospace=False):
         return ft.TextField(
             label=label,
             value=value,
@@ -1423,6 +1412,7 @@ class Dashboard(ft.Container):
             border_color=OUTLINE,
             focused_border_color=PRIMARY,
             color=TEXT,
+            text_style=ft.TextStyle(color=TEXT, font_family=MONO_FONT, size=15) if monospace else None,
         )
 
     def section_title(self, text):
@@ -1441,7 +1431,7 @@ class Dashboard(ft.Container):
             if hasattr(page, "run_task"):
                 page.run_task(self.refresh_after_search, timer)
             else:
-                self.refresh()
+                self._update_entry_list_only()
 
         timer = threading.Timer(0.2, refresh_search)
         timer.daemon = True
@@ -1451,7 +1441,7 @@ class Dashboard(ft.Container):
     async def refresh_after_search(self, timer):
         if self.search_timer is timer:
             self.search_timer = None
-            self.refresh()
+            self._update_entry_list_only()
 
     def on_export_dir_change(self, e):
         self.export_dir = e.control.value
@@ -1669,11 +1659,31 @@ class Dashboard(ft.Container):
 
     def delete_entry(self, entry):
         self.record_activity()
-        self.vault.entries.remove(entry)
-        self.capture_entry_snapshot(None)
-        self.is_dirty = False
-        self.on_save(self.vault)
-        self.refresh()
+        title = entry.title or "Untitled"
+
+        def cancel_delete(e=None):
+            self.close_dialog(dialog)
+
+        def confirm_delete(e=None):
+            self.close_dialog(dialog)
+            if entry in self.vault.entries:
+                self.vault.entries.remove(entry)
+            self.capture_entry_snapshot(None)
+            self.is_dirty = False
+            self.on_save(self.vault)
+            self.refresh()
+            self.show_snack(f"Deleted '{title}'.", bgcolor=SUCCESS)
+
+        dialog = build_confirm_dialog(
+            title="Delete platform?",
+            message=f"This permanently removes '{title}' and its accounts from your encrypted vault.",
+            confirm_label="Delete platform",
+            on_confirm=confirm_delete,
+            on_cancel=cancel_delete,
+            tokens=self.tokens,
+            destructive=True,
+        )
+        self.show_dialog(dialog)
 
     def add_account(self, entry):
         self.record_activity()
@@ -1798,7 +1808,10 @@ class Dashboard(ft.Container):
 
     def toggle_theme(self, e):
         self.ui_theme = "light" if self.ui_theme == "dark" else "dark"
+        self.tokens = get_tokens(self.ui_theme)
         apply_palette(self.ui_theme)
+        if self.on_theme_change:
+            self.on_theme_change(self.ui_theme)
         self.bgcolor = BG
         page = self.get_page()
         if page:

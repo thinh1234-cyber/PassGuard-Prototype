@@ -3,8 +3,11 @@ import threading
 
 import flet as ft
 
+from src.pin_store import PinStore
 from src.storage import VaultStorage
 from src.ui.dashboard import Dashboard
+from src.ui.login_view import build_login_view
+from src.ui.theme import DARK_TOKENS, LIGHT_TOKENS, build_flet_theme, get_tokens
 from src.updater import cleanup_old_executable
 
 COLORS = getattr(ft, "Colors", None) or getattr(ft, "colors")
@@ -14,26 +17,6 @@ def run_flet(target, **kwargs):
     if hasattr(ft, "run"):
         return ft.run(target, **kwargs)
     return ft.app(target=target, **kwargs)
-
-
-def flet_button(content, **kwargs):
-    if hasattr(ft, "Button"):
-        return ft.Button(content=content, **kwargs)
-    return ft.ElevatedButton(content, **kwargs)
-
-
-def show_snack(page, message, bgcolor=None):
-    snack_bar = ft.SnackBar(ft.Text(message), bgcolor=bgcolor)
-    if hasattr(page, "show_snack_bar"):
-        page.show_snack_bar(snack_bar)
-    elif hasattr(page, "open"):
-        page.open(snack_bar)
-    elif hasattr(page, "show_dialog"):
-        page.show_dialog(snack_bar)
-    else:
-        page.snack_bar = snack_bar
-        snack_bar.open = True
-        page.update()
 
 
 def is_android_page(page: ft.Page) -> bool:
@@ -47,90 +30,45 @@ def main(page: ft.Page):
         pass
 
     page.title = "PassGuard Prototype"
-    page.theme_mode = ft.ThemeMode.DARK
+    page.theme = build_flet_theme(LIGHT_TOKENS)
+    page.dark_theme = build_flet_theme(DARK_TOKENS)
+    page.theme_mode = ft.ThemeMode.LIGHT
+    page.bgcolor = LIGHT_TOKENS.bg
     page.padding = 0
     page.spacing = 0
     page.vertical_alignment = ft.MainAxisAlignment.CENTER
     page.horizontal_alignment = ft.CrossAxisAlignment.CENTER
-    
+
     storage = VaultStorage()
-    current_password = [None]  # To keep track of the session password
+    pin_store = PinStore(storage.filepath)
+    current_password = [None]
+    current_theme = ["light"]
 
     def show_login():
-        page.controls.clear()
-        page.vertical_alignment = ft.MainAxisAlignment.CENTER
-        page.horizontal_alignment = ft.CrossAxisAlignment.CENTER
-        
-        password_input = ft.TextField(
-            label="Master Password",
-            password=True,
-            can_reveal_password=True,
-            expand=True,
-            on_submit=lambda e: unlock_clicked(e)
-        )
-        
-        def unlock_clicked(e):
-            try:
-                # If it's a new file, load() returns an empty Vault
-                vault = storage.load(password_input.value)
-                current_password[0] = password_input.value
-                show_dashboard(vault)
-            except ValueError as ve:
-                show_snack(page, str(ve), bgcolor=COLORS.ERROR)
-                password_input.value = ""
-            except Exception as ex:
-                import traceback
-                page.controls.clear()
-                page.add(ft.Text(f"CRASH: {ex}\n\n{traceback.format_exc()}", color=COLORS.ERROR, selectable=True))
-                page.update()
+        tokens = get_tokens(current_theme[0])
+        page.theme_mode = ft.ThemeMode.DARK if current_theme[0] == "dark" else ft.ThemeMode.LIGHT
+        page.bgcolor = tokens.bg
 
-        page.add(ft.SafeArea(
-            expand=True,
-            content=ft.Container(
-                expand=True,
-                padding=20,
-                alignment=ft.Alignment.CENTER,
-                content=ft.Container(
-                    width=360,
-                    content=ft.Column(
-                        [
-                            ft.Text("PassGuard Prototype", size=28, weight=ft.FontWeight.BOLD),
-                            ft.Text("Offline encrypted vault", color=COLORS.OUTLINE),
-                            ft.Container(height=8),
-                            password_input,
-                            flet_button(
-                                "Unlock",
-                                icon=getattr(ft.Icons, "LOCK_OPEN", None),
-                                on_click=unlock_clicked,
-                                height=48,
-                                style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=8)),
-                            ),
-                        ],
-                        alignment=ft.MainAxisAlignment.CENTER,
-                        horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
-                        spacing=12,
-                    ),
-                ),
-            ),
-        ))
-        password_input.focus()
+        def on_unlocked(vault, password):
+            current_password[0] = password
+            show_dashboard(vault)
+
+        build_login_view(page, storage, on_unlocked, tokens=tokens, pin_store=pin_store)
 
     def show_dashboard(vault):
         active_vault = [vault]
         page.controls.clear()
-        # Reset alignment for dashboard
         page.vertical_alignment = ft.MainAxisAlignment.START
         page.horizontal_alignment = ft.CrossAxisAlignment.START
-        
+
         def on_save(updated_vault):
             active_vault[0] = updated_vault
             if current_password[0]:
                 storage.save(updated_vault, current_password[0])
-                
+
         def on_lock():
             current_password[0] = None
             show_login()
-            page.update()
 
         def on_change_password(current_password_attempt, new_password, updated_vault):
             if current_password_attempt != current_password[0]:
@@ -139,6 +77,7 @@ def main(page: ft.Page):
                 storage.change_password(updated_vault, current_password[0], new_password)
                 active_vault[0] = updated_vault
                 current_password[0] = new_password
+                pin_store.clear()
 
         def on_import_vault(import_path, import_password):
             if not current_password[0]:
@@ -163,11 +102,12 @@ def main(page: ft.Page):
             current_password[0] = None
             if is_android_page(page):
                 show_login()
-                page.update()
                 return
 
+            tokens = get_tokens(current_theme[0])
             page.controls.clear()
-            page.add(ft.Text("PassGuard Prototype has shut down.", color=COLORS.PRIMARY))
+            page.bgcolor = tokens.bg
+            page.add(ft.Text("PassGuard Prototype has shut down.", color=tokens.accent))
             page.update()
 
             window = getattr(page, "window", None)
@@ -179,10 +119,23 @@ def main(page: ft.Page):
 
             threading.Timer(0.2, lambda: os._exit(0)).start()
 
-        dashboard = Dashboard(vault, storage.filepath, on_save, on_lock, on_change_password, on_import_vault, on_import_vault_payload, on_verify_backups, on_shutdown)
+        dashboard = Dashboard(
+            vault,
+            storage.filepath,
+            on_save,
+            on_lock,
+            on_change_password,
+            on_import_vault,
+            on_import_vault_payload,
+            on_verify_backups,
+            on_shutdown,
+            initial_theme=current_theme[0],
+            on_theme_change=lambda mode: current_theme.__setitem__(0, mode),
+        )
         page.add(dashboard)
 
     show_login()
+
 
 if __name__ == "__main__":
     run_flet(main)
