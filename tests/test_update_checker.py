@@ -31,7 +31,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_app_version_metadata_is_defined():
-    assert APP_VERSION == "3.2.1"
+    assert APP_VERSION == "3.3.0"
     assert APP_METADATA["name"] == "PassGuard Prototype"
     assert APP_METADATA["repository"] == "thinh1234-cyber/PassGuard-Prototype"
     assert APP_METADATA["git_remote_url"] == "https://github.com/thinh1234-cyber/PassGuard-Prototype.git"
@@ -124,8 +124,8 @@ def test_android_installer_extension_and_jni_override_configured():
 
 
 def test_is_newer_version_uses_current_version_default():
-    assert is_newer_version("3.2.2") is True
-    assert is_newer_version("3.2.1") is False
+    assert is_newer_version("3.3.1") is True
+    assert is_newer_version("3.3.0") is False
 
 
 def test_github_release_urls_use_project_repository():
@@ -191,6 +191,7 @@ def test_check_for_update_auto_falls_back_to_git_when_api_fails():
     assert result.source == "git-tags"
     assert result.update_available is True
     assert result.latest_release.version.normalized == "3.0.5"
+    assert result.fallback_reason == "rate limited"
 
 
 def test_check_for_update_from_github_api_uses_injected_fetcher_without_network():

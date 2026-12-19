@@ -15,6 +15,7 @@ from urllib.request import Request, urlopen
 from src.update_checker import (
     ReleaseAsset,
     ReleaseInfo,
+    build_ssl_context,
     fetch_text,
     parse_sha256sums,
     verify_file_sha256,
@@ -137,7 +138,7 @@ def download_file_with_progress(
     )
     downloaded = 0
     try:
-        with urlopen(request, timeout=timeout) as response:
+        with urlopen(request, timeout=timeout, context=build_ssl_context()) as response:
             final_url = response.geturl()
             if final_url:
                 validate_download_url(final_url)

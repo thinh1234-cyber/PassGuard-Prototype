@@ -110,6 +110,8 @@ $arguments = @(
     "--hidden-import", "cryptography",
     "--hidden-import", "argon2",
     "--hidden-import", "argon2.low_level",
+    "--hidden-import", "certifi",
+    "--collect-data", "certifi",
     "-y"
 )
 

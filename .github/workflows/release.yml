@@ -41,17 +41,24 @@ jobs:
         shell: pwsh
         run: python -m pytest -q
 
+      - name: Read application version
+        id: version
+        shell: pwsh
+        run: |
+          $ver = (python -c "from src.version import APP_VERSION; print(APP_VERSION)").Trim()
+          "value=$ver" >> $env:GITHUB_OUTPUT
+
       - name: Build single-file Windows EXE
         shell: pwsh
         run: |
           .\build.ps1 -Clean
-          Copy-Item -Path "release\PassGuardPrototype.exe" -Destination "release\PassGuardPrototype-windows-x64.exe" -Force
+          Copy-Item -Path "release\PassGuardPrototype.exe" -Destination "release\PassGuardPrototype-v${{ steps.version.outputs.value }}-windows-x64.exe" -Force
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
           name: windows-release
-          path: release/PassGuardPrototype-windows-x64.exe
+          path: release/PassGuardPrototype-v*-windows-x64.exe
           if-no-files-found: error
           retention-days: 14
 
@@ -135,13 +142,13 @@ jobs:
             echo "No APK found in release/android" >&2
             exit 1
           fi
-          cp "$APK_FILE" release/android/PassGuardPrototype-android-arm64-v8a.apk
+          cp "$APK_FILE" "release/android/PassGuardPrototype-v${{ steps.version.outputs.value }}-android-arm64-v8a.apk"
 
       - name: Upload Android artifact
         uses: actions/upload-artifact@v4
         with:
           name: android-release
-          path: release/android/PassGuardPrototype-android-arm64-v8a.apk
+          path: release/android/PassGuardPrototype-v*-android-arm64-v8a.apk
           if-no-files-found: error
           retention-days: 14
 
@@ -193,14 +200,16 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.release_tag.outputs.tag }}
         run: |
+          WIN_ASSET=$(basename "$(find dist-release -maxdepth 1 -name 'PassGuardPrototype-*-windows-x64.exe' | head -n 1)")
+          APK_ASSET=$(basename "$(find dist-release -maxdepth 1 -name 'PassGuardPrototype-*-android-arm64-v8a.apk' | head -n 1)")
           {
             echo "## Downloads"
             echo ""
             echo "### Windows"
-            echo "- \`PassGuardPrototype-windows-x64.exe\` — single-file executable (supports in-app update & auto-restart)."
+            echo "- \`$WIN_ASSET\` — single-file executable (supports in-app update & auto-restart)."
             echo ""
             echo "### Android"
-            echo "- \`PassGuardPrototype-android-arm64-v8a.apk\` — APK for arm64-v8a devices (supports in-app download, SHA-256 verification & native Package Installer)."
+            echo "- \`$APK_ASSET\` — APK for arm64-v8a devices (supports in-app download, SHA-256 verification & native Package Installer)."
             echo ""
             echo "### Verification (\`SHA256SUMS.txt\`)"
             echo '```text'

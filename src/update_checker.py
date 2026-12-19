@@ -11,6 +11,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import ssl
 import subprocess
 from typing import Any, Callable, Mapping
 from urllib.request import Request, urlopen
@@ -85,6 +86,7 @@ class UpdateCheckResult:
     source: str = "github-api"
     local_commit: str | None = None
     remote_commit: str | None = None
+    fallback_reason: str | None = None
 
 
 def parse_version(value: str) -> ParsedVersion:
@@ -179,6 +181,16 @@ def parse_github_release(data: Mapping[str, Any]) -> ReleaseInfo:
     )
 
 
+def build_ssl_context() -> ssl.SSLContext:
+    """Create an SSL context using certifi's CA bundle when available."""
+    try:
+        import certifi
+
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        return ssl.create_default_context()
+
+
 def fetch_text(url: str, timeout: float = 10.0) -> str:
     """Fetch plain text from a URL. Kept separate so update checks stay opt-in."""
     request = Request(
@@ -187,12 +199,12 @@ def fetch_text(url: str, timeout: float = 10.0) -> str:
             "User-Agent": f"{APP_NAME}/{APP_VERSION}",
         },
     )
-    with urlopen(request, timeout=timeout) as response:
+    with urlopen(request, timeout=timeout, context=build_ssl_context()) as response:
         charset = response.headers.get_content_charset("utf-8")
         return response.read().decode(charset)
 
 
-def fetch_json(url: str, timeout: float = 5.0) -> Any:
+def fetch_json(url: str, timeout: float = 10.0) -> Any:
     """Fetch JSON from a URL. Kept separate so update checks stay opt-in."""
     request = Request(
         url,
@@ -201,7 +213,7 @@ def fetch_json(url: str, timeout: float = 5.0) -> Any:
             "User-Agent": f"{APP_NAME}/{APP_VERSION}",
         },
     )
-    with urlopen(request, timeout=timeout) as response:
+    with urlopen(request, timeout=timeout, context=build_ssl_context()) as response:
         charset = response.headers.get_content_charset("utf-8")
         return json.loads(response.read().decode(charset))
 
@@ -270,12 +282,21 @@ def check_for_update_auto(
         )
     except Exception as api_error:
         try:
-            return check_for_update(
+            fallback_result = check_for_update(
                 current_version=current_version,
                 runner=runner,
                 remote_url=remote_url,
                 owner=owner,
                 repo=repo,
+            )
+            return UpdateCheckResult(
+                current_version=fallback_result.current_version,
+                latest_release=fallback_result.latest_release,
+                update_available=fallback_result.update_available,
+                source=fallback_result.source,
+                local_commit=fallback_result.local_commit,
+                remote_commit=fallback_result.remote_commit,
+                fallback_reason=str(api_error),
             )
         except Exception:
             raise api_error

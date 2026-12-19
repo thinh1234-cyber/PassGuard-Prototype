@@ -1,6 +1,6 @@
 [project]
 name = "passguard-prototype"
-version = "3.2.1"
+version = "3.3.0"
 description = "Offline encrypted password vault"
 requires-python = ">=3.12,<3.13"
 dependencies = [
@@ -8,6 +8,7 @@ dependencies = [
     "cryptography==43.0.1",
     "pydantic==2.11.7",
     "argon2-cffi==25.1.0",
+    "certifi>=2024.0.0",
 ]
 
 [tool.flet.android]

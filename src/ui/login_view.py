@@ -83,13 +83,11 @@ def build_login_view(
     page.horizontal_alignment = ft.CrossAxisAlignment.CENTER
 
     # Reusable controls updated in place for crisp 60fps interaction.
-    seal = ft.Container(
-        width=54,
-        height=54,
-        border_radius=16,
-        bgcolor=tokens.accent_soft,
-        alignment=alignment_center(),
-        content=ft.Icon(ICONS.SHIELD, color=tokens.accent, size=28),
+    seal = ft.Image(
+        src="icons/brand_seal.svg",
+        width=56,
+        height=56,
+        fit=getattr(ft.BoxFit, "CONTAIN", None),
     )
     brand_title = ft.Text(
         "PassGuard",

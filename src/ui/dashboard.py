@@ -13,6 +13,12 @@ import flet as ft
 from src.models import Account, Entry, Vault
 from src.passwords import generate_password
 from src.ui.components import avatar_badge, build_confirm_dialog
+from src.ui.entry_view import (
+    build_entry_detail_view,
+    filter_and_sort_entries,
+    find_reused_passwords,
+)
+from src.ui.generator_dialog import build_generator_content, open_generator_dialog
 from src.ui.theme import (
     COLORS,
     ICONS,
@@ -149,6 +155,9 @@ class Dashboard(ft.Container):
         self.selected_entry_snapshot = None
         self.selected_entry_is_new = False
         self.show_settings = False
+        self.show_generator = False
+        self.edit_mode = False
+        self.filter_mode = "all"
         self.search_query = ""
         self.pending_import_path = None
         self.pending_import_payload = None
@@ -164,6 +173,7 @@ class Dashboard(ft.Container):
         self.idle_lock_seconds = int(os.environ.get("LUUPASS_IDLE_LOCK_SECONDS", "300"))
         self._layout_initialized = False
         self._entry_list_view = None
+        self._search_input = None
         self._dirty_badge_control = None
 
         self.export_picker = self.create_file_picker(self.export_result)
@@ -179,6 +189,7 @@ class Dashboard(ft.Container):
         if self.uses_legacy_file_picker():
             page.overlay.extend([self.export_picker, self.export_folder_picker, self.import_picker])
         page.on_resize = self.handle_resize
+        page.on_keyboard_event = self.handle_keyboard_shortcut
         page.padding = 0
         page.spacing = 0
         page.bgcolor = BG
@@ -186,8 +197,35 @@ class Dashboard(ft.Container):
         self.handle_resize(force=True)
 
     def will_unmount(self):
+        page = self.get_page()
+        if page is not None:
+            try:
+                page.on_keyboard_event = None
+            except Exception:
+                pass
         self.clear_clipboard_now()
         self.cancel_timers()
+
+    def handle_keyboard_shortcut(self, e):
+        if self.is_mobile:
+            return
+        key = str(getattr(e, "key", "") or "").lower()
+        ctrl = bool(getattr(e, "ctrl", False))
+        if ctrl and key == "f":
+            if self._search_input is not None and getattr(self._search_input, "page", None):
+                try:
+                    self._search_input.focus()
+                except Exception:
+                    pass
+        elif ctrl and key == "n":
+            self.add_new_entry(e)
+        elif ctrl and key == "s":
+            if self.selected_entry and self.edit_mode:
+                self.save_current_entry(e)
+        elif ctrl and key == "l":
+            self.request_lock(e)
+        elif key == "escape" and self.edit_mode and self.selected_entry:
+            self.cancel_entry_edit()
 
     def get_page(self):
         try:
@@ -456,17 +494,141 @@ class Dashboard(ft.Container):
         self.guard_dirty(self.shutdown_now, title="Shutdown PassGuard Prototype")
 
     def filtered_entries(self):
-        query = self.search_query.strip().lower()
-        if not query:
-            return list(self.vault.entries)
+        reused = find_reused_passwords(self.vault)
+        return filter_and_sort_entries(
+            self.vault.entries,
+            query=self.search_query,
+            filter_mode=self.filter_mode,
+            reused_passwords=reused,
+        )
 
-        matches = []
-        for entry in self.vault.entries:
-            entry_match = query in (entry.title or "").lower() or query in (entry.url or "").lower()
-            account_match = any(query in (account.username or "").lower() for account in entry.accounts)
-            if entry_match or account_match:
-                matches.append(entry)
-        return matches
+    def _copy_sync(self, val):
+        page = self.get_page()
+        if page and hasattr(page, "run_task"):
+            page.run_task(self.copy_to_clipboard, val)
+        else:
+            asyncio.create_task(self.copy_to_clipboard(val))
+
+    def _open_url_sync(self, url):
+        target = (url or "").strip()
+        if not target:
+            return
+        if not target.startswith(("http://", "https://")):
+            target = f"https://{target}"
+
+        async def _launch():
+            page = self.get_page()
+            try:
+                launcher = getattr(ft, "UrlLauncher", None)
+                if launcher:
+                    await self.maybe_await(launcher().launch_url(target))
+                elif page and hasattr(page, "launch_url"):
+                    await self.maybe_await(page.launch_url(target))
+            except Exception as ex:
+                self.show_snack(f"Could not open URL: {ex}", bgcolor=ERROR)
+
+        page = self.get_page()
+        if page and hasattr(page, "run_task"):
+            page.run_task(_launch)
+        else:
+            asyncio.create_task(_launch())
+
+    def quick_copy_entry(self, entry):
+        self.record_activity()
+        accounts = [acc for acc in entry.accounts if acc.password]
+        if not accounts:
+            self.show_snack("No saved password for this platform.", bgcolor=ERROR)
+            return
+        if len(accounts) == 1:
+            self._copy_sync(accounts[0].password)
+            return
+
+        def pick(account):
+            self.close_dialog(dialog)
+            self._copy_sync(account.password)
+
+        rows = [
+            ft.ListTile(
+                leading=ft.Icon(ICONS.PERSON, color=PRIMARY, size=20),
+                title=ft.Text(
+                    acc.username or f"Account {idx + 1}",
+                    color=TEXT,
+                    font_family=MONO_FONT,
+                    size=14,
+                ),
+                trailing=ft.Icon(ICONS.COPY, color=PRIMARY, size=18),
+                on_click=lambda e, a=acc: pick(a),
+            )
+            for idx, acc in enumerate(accounts)
+        ]
+        dialog = ft.AlertDialog(
+            modal=True,
+            bgcolor=SURFACE,
+            title=ft.Text(f"Copy password — {entry.title or 'Untitled'}", color=TEXT, size=16),
+            content=ft.Container(width=340, content=ft.Column(rows, tight=True, spacing=2)),
+            actions=[ft.TextButton("Cancel", on_click=lambda e: self.close_dialog(dialog))],
+            actions_alignment=ft.MainAxisAlignment.END,
+        )
+        self.show_dialog(dialog)
+
+    def set_filter_mode(self, mode):
+        self.record_activity()
+        self.filter_mode = mode
+        self.refresh()
+
+    def open_generator(self, e=None):
+        self.record_activity()
+        if self.is_mobile:
+            def do_open_gen():
+                self.show_generator = True
+                self.show_settings = False
+                self.capture_entry_snapshot(None)
+                self.edit_mode = False
+                self.refresh()
+
+            self.guard_dirty(do_open_gen)
+            return
+
+        page = self.get_page()
+        open_generator_dialog(
+            page,
+            self.tokens,
+            on_copy=self._copy_sync,
+            show_dialog=self.show_dialog,
+            close_dialog=self.close_dialog,
+        )
+
+    def open_generator_for_account(self, account, password_field):
+        def apply_password(new_password):
+            account.password = new_password
+            password_field.value = new_password
+            self.mark_dirty()
+            if getattr(password_field, "page", None):
+                password_field.update()
+            self.show_snack("Password applied. Save changes to persist it.", bgcolor=SUCCESS)
+
+        page = self.get_page()
+        open_generator_dialog(
+            page,
+            self.tokens,
+            on_copy=self._copy_sync,
+            on_use=apply_password,
+            show_dialog=self.show_dialog,
+            close_dialog=self.close_dialog,
+        )
+
+    def toggle_edit_mode(self):
+        self.record_activity()
+        self.edit_mode = True
+        self.capture_entry_snapshot(self.selected_entry, is_new=self.selected_entry_is_new)
+        self.refresh()
+
+    def cancel_entry_edit(self):
+        self.record_activity()
+        if self.is_dirty:
+            self.revert_dirty_entry()
+        self.edit_mode = False
+        self.refresh()
 
     def get_offline_favicon(self, title, size=44):
         return avatar_badge(title, size=size, font_size=18 if size >= 44 else 15)
@@ -515,107 +677,129 @@ class Dashboard(ft.Container):
         )
 
     def search_field(self):
-        return ft.TextField(
+        self._search_input = ft.TextField(
             hint_text="Search vault...",
             value=self.search_query,
             prefix_icon=ICONS.SEARCH,
             on_change=self.on_search_change,
-            border_radius=8,
-            bgcolor=SURFACE,
-            border_color=OUTLINE,
+            border_radius=10,
+            bgcolor=SURFACE_LOW,
+            border_color=BORDER,
             focused_border_color=PRIMARY,
             color=TEXT,
-            hint_style=ft.TextStyle(color=OUTLINE),
+            hint_style=ft.TextStyle(color=MUTED),
             content_padding=12,
         )
+        return self._search_input
 
     def build_sidebar(self):
         return ft.Container(
-            width=300,
-            padding=24,
+            width=252,
+            padding=20,
             bgcolor=SIDEBAR,
             border=border_only(right=ft.BorderSide(1, BORDER)),
             content=ft.Column(
                 [
                     ft.Row(
                         [
-                            ft.Container(
-                                width=42,
-                                height=42,
-                                border_radius=8,
-                                bgcolor=PRIMARY_CONTAINER,
-                                alignment=alignment_center(),
-                                content=ft.Icon(ICONS.SHIELD, color=ON_PRIMARY, size=24),
+                            ft.Image(
+                                src="icons/brand_seal.svg",
+                                width=40,
+                                height=40,
+                                fit=getattr(ft.BoxFit, "CONTAIN", None),
                             ),
                             ft.Column(
                                 [
-                                    ft.Text("PassGuard Prototype", size=22, color=TEXT, weight=ft.FontWeight.BOLD),
-                                    ft.Text("Offline Vault", size=12, color=MUTED),
+                                    ft.Text("PassGuard", size=19, color=TEXT, weight=ft.FontWeight.BOLD),
+                                    ft.Text(f"v{APP_VERSION}", size=11, color=MUTED, font_family=MONO_FONT),
                                 ],
                                 spacing=0,
                             ),
                         ],
-                        spacing=12,
+                        spacing=10,
                     ),
-                    ft.Container(height=20),
-                    ft.Container(
-                        padding=16,
-                        border_radius=8,
-                        bgcolor=SURFACE,
-                        border=border_all(1, BORDER),
-                        content=ft.Column(
-                            [
-                                ft.Text("Vault Status", size=12, color=MUTED, weight=ft.FontWeight.W_600),
-                                ft.Row(
-                                    [
-                                        ft.Icon(ICONS.CHECK_CIRCLE, color=SUCCESS, size=18),
-                                        ft.Text("Secure", color=TEXT, size=20, weight=ft.FontWeight.W_600),
-                                    ],
-                                    spacing=8,
-                                ),
-                                ft.Text(f"{len(self.vault.entries)} total platforms", color=MUTED, size=13),
-                            ],
-                            spacing=8,
-                        ),
+                    ft.Container(height=16),
+                    self.text_button(
+                        "All Items",
+                        ICONS.LIST,
+                        lambda e: self.select_entry(None),
+                        selected=not self.show_settings and not self.show_generator and self.selected_entry is None,
                     ),
-                    ft.Container(height=18),
-                    self.text_button("All Items", ICONS.LIST, lambda e: self.select_entry(None), selected=not self.show_settings and self.selected_entry is None),
                     self.text_button("Add Platform", ICONS.ADD, self.add_new_entry),
+                    self.text_button("Generator", ICONS.PASSWORD, self.open_generator),
                     ft.Container(expand=True),
                     self.text_button("Settings", ICONS.SETTINGS, self.open_settings, selected=self.show_settings),
-                    self.text_button("Shutdown", icon_or("POWER_SETTINGS_NEW", icon_or("POWER", ICONS.CLOSE)), self.request_shutdown),
                     self.text_button("Lock Vault", ICONS.LOCK, self.request_lock),
+                    self.text_button("Shutdown", icon_or("POWER_SETTINGS_NEW", icon_or("POWER", ICONS.CLOSE)), self.request_shutdown),
                 ],
                 expand=True,
-                spacing=8,
+                spacing=6,
             ),
         )
 
+    def build_filter_chips(self):
+        def chip(mode, label):
+            active = self.filter_mode == mode
+            return ft.Container(
+                padding=padding_symmetric(horizontal=12, vertical=6),
+                border_radius=999,
+                bgcolor=PRIMARY if active else SURFACE_LOW,
+                on_click=lambda e, m=mode: self.set_filter_mode(m),
+                content=ft.Text(
+                    label,
+                    size=12,
+                    weight=ft.FontWeight.W_600,
+                    color=ON_PRIMARY if active else MUTED,
+                ),
+            )
+
+        return ft.Row(
+            [
+                chip("all", "All"),
+                chip("weak", "Weak"),
+                chip("reused", "Reused"),
+            ],
+            spacing=6,
+        )
+
     def build_entry_tile(self, entry):
-        selected = self.selected_entry == entry and not self.show_settings
+        selected = self.selected_entry == entry and not self.show_settings and not self.show_generator
         return ft.Container(
-            height=76,
+            height=74,
             border_radius=10,
             bgcolor=ACCENT_SOFT if selected else SURFACE,
             border=border_all(1, PRIMARY if selected else BORDER),
-            padding=padding_only(left=12, right=12, top=10, bottom=10),
+            padding=padding_only(left=10, right=6, top=8, bottom=8),
             on_click=lambda e, entry=entry: self.select_entry(entry),
             content=ft.Row(
                 [
-                    ft.Container(width=3, height=44, border_radius=4, bgcolor=PRIMARY if selected else "transparent"),
-                    self.get_offline_favicon(entry.title),
+                    ft.Container(width=3, height=40, border_radius=4, bgcolor=PRIMARY if selected else "transparent"),
+                    self.get_offline_favicon(entry.title, size=42),
                     ft.Column(
                         [
                             ft.Text(entry.title or "Untitled", size=15, color=TEXT, weight=ft.FontWeight.W_600, overflow=ft.TextOverflow.ELLIPSIS),
-                            ft.Text(entry.url or f"{len(entry.accounts)} account(s)", size=12, color=MUTED, overflow=ft.TextOverflow.ELLIPSIS),
+                            ft.Text(
+                                entry.url or f"{len(entry.accounts)} account(s)",
+                                size=12,
+                                color=MUTED,
+                                overflow=ft.TextOverflow.ELLIPSIS,
+                            ),
                         ],
                         expand=True,
                         spacing=2,
                         alignment=ft.MainAxisAlignment.CENTER,
                     ),
-                    ft.Text(str(len(entry.accounts)), color=PRIMARY, size=13, weight=ft.FontWeight.W_600),
+                    ft.IconButton(
+                        icon=ICONS.COPY,
+                        icon_color=PRIMARY,
+                        icon_size=18,
+                        tooltip="Quick Copy Password",
+                        on_click=lambda e, entry=entry: self.quick_copy_entry(entry),
+                        width=40,
+                        height=40,
+                    ),
                 ],
-                spacing=10,
+                spacing=8,
             ),
         )
 
@@ -623,11 +807,28 @@ class Dashboard(ft.Container):
         entries = self.filtered_entries()
         list_controls = [self.build_entry_tile(entry) for entry in entries]
         if not list_controls:
+            has_filter = bool(self.search_query.strip()) or self.filter_mode != "all"
+            icon_src = "icons/search_empty.svg" if has_filter else "icons/empty_vault.svg"
+            title = "No matching items" if has_filter else "Your vault is empty"
+            subtitle = "Try another keyword or filter." if has_filter else "Add your first platform to get started."
             list_controls = [
                 ft.Container(
-                    height=180,
+                    height=260,
                     alignment=alignment_center(),
-                    content=ft.Text("No matching items", color=MUTED, size=14),
+                    content=ft.Column(
+                        [
+                            ft.Image(
+                                src=icon_src,
+                                width=140,
+                                height=112,
+                                fit=getattr(ft.BoxFit, "CONTAIN", None),
+                            ),
+                            ft.Text(title, color=TEXT, size=15, weight=ft.FontWeight.W_600),
+                            ft.Text(subtitle, color=MUTED, size=13),
+                        ],
+                        horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                        spacing=6,
+                    ),
                 )
             ]
         return list_controls
@@ -645,49 +846,45 @@ class Dashboard(ft.Container):
         self._entry_list_view = ft.ListView(
             list_controls,
             spacing=8,
-            item_extent=84,
-            cache_extent=672,
-            padding=padding_only(top=6),
+            padding=padding_only(top=4, bottom=72 if mobile else 8),
             expand=True,
         )
 
-        header = ft.Column(
-            [
+        header_controls = []
+        if not mobile:
+            header_controls.append(
                 ft.Row(
                     [
                         ft.Column(
                             [
-                                ft.Text("Vault", size=28 if mobile else 30, color=TEXT, weight=ft.FontWeight.BOLD),
-                                ft.Text(f"{len(self.vault.entries)} platforms protected", size=13, color=MUTED),
+                                ft.Text("Vault", size=26, color=TEXT, weight=ft.FontWeight.BOLD),
+                                ft.Text(f"{len(self.vault.entries)} platforms", size=12, color=MUTED, font_family=MONO_FONT),
                             ],
                             expand=True,
                             spacing=0,
                         ),
                         self.icon_action(ICONS.ADD, "Add Platform", self.add_new_entry),
-                        self.icon_action(ICONS.SETTINGS, "Settings", self.open_settings),
                     ],
                     spacing=8,
-                ),
-                self.search_field(),
-            ],
-            spacing=14,
-        )
+                )
+            )
+        header_controls.extend([self.search_field(), self.build_filter_chips()])
 
         return ft.Container(
             expand=True,
-            padding=16 if mobile else 24,
+            padding=padding_only(left=16, right=16, top=12, bottom=0) if mobile else 20,
             bgcolor=BG if mobile else SHELL,
             border=border_only(right=ft.BorderSide(1, BORDER)) if not mobile else None,
             content=ft.Column(
                 [
-                    header,
+                    ft.Column(header_controls, spacing=10),
                     ft.Container(
                         expand=True,
                         content=self._entry_list_view,
                     ),
                 ],
                 expand=True,
-                spacing=16,
+                spacing=12,
             ),
         )
 
@@ -695,7 +892,7 @@ class Dashboard(ft.Container):
         return ft.Row(
             [
                 self.build_sidebar(),
-                ft.Container(width=390, content=self.build_list_panel(mobile=False)),
+                ft.Container(width=350, content=self.build_list_panel(mobile=False)),
                 ft.Container(expand=True, bgcolor=BG, padding=24, content=self.build_detail_panel()),
             ],
             expand=True,
@@ -703,13 +900,29 @@ class Dashboard(ft.Container):
         )
 
     def build_mobile_shell(self):
-        if self.selected_entry or self.show_settings:
-            title = "Settings" if self.show_settings else (self.selected_entry.title or "Entry Details")
+        def bottom_tab(label, icon, active, on_click):
+            return ft.Container(
+                expand=True,
+                on_click=on_click,
+                padding=padding_symmetric(horizontal=8, vertical=6),
+                content=ft.Column(
+                    [
+                        ft.Icon(icon, color=PRIMARY if active else MUTED, size=22),
+                        ft.Text(label, size=11, color=PRIMARY if active else MUTED, weight=ft.FontWeight.W_600 if active else ft.FontWeight.NORMAL),
+                    ],
+                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                    spacing=2,
+                    tight=True,
+                ),
+            )
+
+        if self.selected_entry:
+            title = self.selected_entry.title or "Entry Details"
             shell = ft.Column(
                 [
                     ft.Container(
                         height=56,
-                        padding=padding_symmetric(horizontal=12, vertical=4),
+                        padding=padding_symmetric(horizontal=8, vertical=4),
                         bgcolor=SHELL,
                         border=border_only(bottom=ft.BorderSide(1, BORDER)),
                         content=ft.Row(
@@ -721,70 +934,110 @@ class Dashboard(ft.Container):
                             spacing=4,
                         ),
                     ),
-                    ft.Container(expand=True, padding=padding_only(left=16, right=16, top=16, bottom=12), bgcolor=BG, content=self.build_detail_panel()),
+                    ft.Container(expand=True, padding=padding_only(left=14, right=14, top=14, bottom=12), bgcolor=BG, content=self.build_detail_panel()),
                 ],
                 expand=True,
                 spacing=0,
             )
             return ft.SafeArea(content=shell, expand=True)
 
+        bottom_nav = ft.Container(
+            height=62,
+            bgcolor=SHELL,
+            border=border_only(top=ft.BorderSide(1, BORDER)),
+            content=ft.Row(
+                [
+                    bottom_tab("Vault", ICONS.LIST, not self.show_settings and not self.show_generator, lambda e: self.select_entry(None)),
+                    bottom_tab("Generator", ICONS.PASSWORD, self.show_generator, self.open_generator),
+                    bottom_tab("Settings", ICONS.SETTINGS, self.show_settings, self.open_settings),
+                ],
+                alignment=ft.MainAxisAlignment.SPACE_AROUND,
+            ),
+        )
+
+        if self.show_settings or self.show_generator:
+            top_title = "Settings" if self.show_settings else "Password Generator"
+            active_body = (
+                self.build_settings_view()
+                if self.show_settings
+                else build_generator_content(self.tokens, on_copy=self._copy_sync)
+            )
+            shell = ft.Column(
+                [
+                    ft.Container(
+                        height=56,
+                        padding=padding_symmetric(horizontal=16, vertical=4),
+                        bgcolor=SHELL,
+                        border=border_only(bottom=ft.BorderSide(1, BORDER)),
+                        content=ft.Row(
+                            [
+                                ft.Text(top_title, color=TEXT, size=19, weight=ft.FontWeight.BOLD, expand=True),
+                                ft.IconButton(icon=ICONS.LOCK, icon_color=MUTED, tooltip="Lock Vault", on_click=self.request_lock, width=48, height=48),
+                            ],
+                        ),
+                    ),
+                    ft.Container(expand=True, padding=14, bgcolor=BG, content=active_body),
+                    bottom_nav,
+                ],
+                expand=True,
+                spacing=0,
+            )
+            return ft.SafeArea(content=shell, expand=True)
+
+        # Mobile Vault list: single clean top bar, thumb-zone FAB, 3-tab bottom bar.
+        fab = ft.Container(
+            right=18,
+            bottom=18,
+            content=ft.FloatingActionButton(
+                icon=ICONS.ADD,
+                bgcolor=PRIMARY,
+                foreground_color=ON_PRIMARY,
+                tooltip="Add Platform",
+                on_click=self.add_new_entry,
+            ),
+        )
+        list_with_fab = ft.Stack(
+            [
+                self.build_list_panel(mobile=True),
+                fab,
+            ],
+            expand=True,
+        )
         shell = ft.Column(
             [
                 ft.Container(
                     height=56,
                     padding=padding_symmetric(horizontal=16, vertical=4),
                     bgcolor=SHELL,
+                    border=border_only(bottom=ft.BorderSide(1, BORDER)),
                     content=ft.Row(
                         [
-                            ft.Text("PassGuard", color=PRIMARY, size=22, weight=ft.FontWeight.BOLD, expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
-                            ft.IconButton(icon=ICONS.ADD, icon_color=TEXT, bgcolor=SURFACE_HIGH, on_click=self.add_new_entry, width=48, height=48),
-                            ft.IconButton(icon=ICONS.LOCK, icon_color=MUTED, tooltip="Lock Vault", on_click=self.request_lock, width=48, height=48),
-                        ],
-                        spacing=4,
-                    ),
-                ),
-                ft.Container(
-                    margin=margin_only(left=16, right=16, top=12, bottom=0),
-                    padding=14,
-                    border_radius=8,
-                    bgcolor=SURFACE,
-                    border=border_all(1, BORDER),
-                    content=ft.Row(
-                        [
-                            ft.Column(
-                                [
-                                    ft.Text("Vault Status", color=MUTED, size=12, weight=ft.FontWeight.W_600),
-                                    ft.Row([ft.Icon(ICONS.CHECK_CIRCLE, color=SUCCESS, size=20), ft.Text("Secure", color=TEXT, size=20, weight=ft.FontWeight.W_600)], spacing=8),
-                                ],
-                                expand=True,
-                                spacing=4,
+                            ft.Image(
+                                src="icons/brand_seal.svg",
+                                width=30,
+                                height=30,
+                                fit=getattr(ft.BoxFit, "CONTAIN", None),
                             ),
-                            ft.Column(
-                                [
-                                    ft.Text(str(len(self.vault.entries)), color=PRIMARY, size=28, weight=ft.FontWeight.BOLD),
-                                    ft.Text("Items", color=MUTED, size=12),
-                                ],
-                                horizontal_alignment=ft.CrossAxisAlignment.END,
-                                spacing=0,
+                            ft.Text("PassGuard", color=TEXT, size=19, weight=ft.FontWeight.BOLD, expand=True),
+                            ft.Container(
+                                padding=padding_symmetric(horizontal=8, vertical=4),
+                                border_radius=999,
+                                bgcolor=ACCENT_SOFT,
+                                content=ft.Text(
+                                    f"{len(self.vault.entries)} items",
+                                    size=11,
+                                    color=PRIMARY,
+                                    font_family=MONO_FONT,
+                                    weight=ft.FontWeight.W_600,
+                                ),
                             ),
+                            ft.IconButton(icon=ICONS.LOCK, icon_color=MUTED, tooltip="Lock Vault", on_click=self.request_lock, width=44, height=44),
                         ],
+                        spacing=8,
                     ),
                 ),
-                self.build_list_panel(mobile=True),
-                ft.Container(
-                    height=60,
-                    padding=padding_symmetric(horizontal=20, vertical=8),
-                    bgcolor=SHELL,
-                    border=border_only(top=ft.BorderSide(1, BORDER)),
-                    content=ft.Row(
-                        [
-                            ft.IconButton(icon=ICONS.LIST, icon_color=PRIMARY, tooltip="Vault", on_click=lambda e: self.select_entry(None), width=56, height=48),
-                            ft.Container(expand=True),
-                            ft.IconButton(icon=ICONS.SETTINGS, icon_color=MUTED, tooltip="Settings", on_click=self.open_settings, width=56, height=48),
-                            ft.IconButton(icon=icon_or("POWER_SETTINGS_NEW", icon_or("POWER", ICONS.CLOSE)), icon_color=MUTED, tooltip="Shutdown", on_click=self.request_shutdown, width=56, height=48),
-                        ],
-                    ),
-                ),
+                ft.Container(expand=True, content=list_with_fab),
+                bottom_nav,
             ],
             expand=True,
             spacing=0,
@@ -797,22 +1050,47 @@ class Dashboard(ft.Container):
         if not self.selected_entry:
             return ft.Container(
                 expand=True,
-                border_radius=8,
+                border_radius=12,
                 bgcolor=SURFACE,
                 border=border_all(1, BORDER),
                 alignment=alignment_center(),
                 content=ft.Column(
                     [
-                        ft.Icon(ICONS.SHIELD, size=56, color=PRIMARY),
-                        ft.Text("Select a platform", color=TEXT, size=24, weight=ft.FontWeight.W_600),
-                        ft.Text("Choose an item from the vault list to view accounts and notes.", color=MUTED, size=14),
+                        ft.Image(
+                            src="icons/empty_vault.svg",
+                            width=180,
+                            height=144,
+                            fit=getattr(ft.BoxFit, "CONTAIN", None),
+                        ),
+                        ft.Text("Select a platform", color=TEXT, size=20, weight=ft.FontWeight.W_600),
+                        ft.Text("Choose an item from the list to view and copy credentials.", color=MUTED, size=14),
                     ],
                     horizontal_alignment=ft.CrossAxisAlignment.CENTER,
                     spacing=8,
                 ),
             )
 
-        return self.build_entry_detail(self.selected_entry)
+        reused = find_reused_passwords(self.vault)
+        return build_entry_detail_view(
+            self.selected_entry,
+            self.tokens,
+            edit_mode=self.edit_mode,
+            is_dirty=self.is_dirty,
+            is_mobile=self.is_mobile,
+            reused_passwords=reused,
+            on_toggle_edit=self.toggle_edit_mode,
+            on_cancel_edit=self.cancel_entry_edit,
+            on_save=self.save_current_entry,
+            on_delete=self.delete_entry,
+            on_add_account=self.add_account,
+            on_remove_account=self.remove_account,
+            on_update_entry=self.update_entry_field,
+            on_update_account=self.update_account_field,
+            on_copy=self._copy_sync,
+            on_open_url=self._open_url_sync,
+            on_open_generator=self.open_generator_for_account,
+            register_dirty_badge=lambda ctrl: setattr(self, "_dirty_badge_control", ctrl),
+        )
 
     def build_entry_detail(self, entry):
         title_field = self.styled_text_field("Platform / Title", entry.title, lambda e: self.update_entry_field(entry, "title", e.control.value), expand=True)
@@ -1177,7 +1455,12 @@ class Dashboard(ft.Container):
                 if platform_name == "windows" and not frozen_windows:
                     lines.append("Running from source; self-restart is available in PassGuardPrototype.exe.")
             else:
-                lines.append("No direct installer asset was found for this platform.")
+                if getattr(result, "fallback_reason", None):
+                    lines.append(f"Direct download unavailable (GitHub API: {result.fallback_reason}).")
+                elif result.source == "git-tags":
+                    lines.append("Release assets may still be building. Check again in a few minutes or open Release.")
+                else:
+                    lines.append("No direct installer asset was found for this platform.")
             message = "\n".join(lines)
         else:
             message = f"PassGuard Prototype is up to date.\nCurrent: {APP_VERSION}\nLatest: {release.version.normalized}"
@@ -1619,6 +1902,8 @@ class Dashboard(ft.Container):
 
         def do_select():
             self.show_settings = False
+            self.show_generator = False
+            self.edit_mode = False
             self.capture_entry_snapshot(entry)
             self.refresh()
 
@@ -1629,6 +1914,8 @@ class Dashboard(ft.Container):
 
         def do_open_settings():
             self.show_settings = True
+            self.show_generator = False
+            self.edit_mode = False
             self.capture_entry_snapshot(None)
             self.refresh()
 
@@ -1639,6 +1926,8 @@ class Dashboard(ft.Container):
 
         def do_back():
             self.show_settings = False
+            self.show_generator = False
+            self.edit_mode = False
             self.capture_entry_snapshot(None)
             self.refresh()
 
@@ -1651,6 +1940,8 @@ class Dashboard(ft.Container):
             new_entry = Entry(title="New Platform", accounts=[Account(username="", password="")])
             self.vault.entries.append(new_entry)
             self.show_settings = False
+            self.show_generator = False
+            self.edit_mode = True
             self.capture_entry_snapshot(new_entry, is_new=True)
             self.is_dirty = True
             self.refresh()
@@ -1708,11 +1999,12 @@ class Dashboard(ft.Container):
         setattr(account, field, value)
         self.mark_dirty()
 
-    def save_current_entry(self, e):
+    def save_current_entry(self, e=None):
         self.record_activity()
         self.save_dirty_changes(show_message=False)
+        self.edit_mode = False
         self.refresh()
-        self.show_snack("Platform Saved Successfully!", bgcolor=SUCCESS)
+        self.show_snack("Platform saved.", bgcolor=SUCCESS)
 
     async def set_clipboard_text(self, val):
         text = "" if val is None else str(val)

@@ -138,4 +138,4 @@ def main(page: ft.Page):
 
 
 if __name__ == "__main__":
-    run_flet(main)
+    run_flet(main, assets_dir="assets")
