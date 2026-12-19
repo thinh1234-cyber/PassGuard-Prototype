@@ -114,8 +114,13 @@ def test_android_installer_extension_and_jni_override_configured():
     assert overrides["jni_flutter"] == "1.1.1"
 
     ext_root = PROJECT_ROOT / "extensions" / "passguard_apk_installer" / "src" / "flutter" / "passguard_apk_installer"
+    kotlin_dir = ext_root / "android" / "src" / "main" / "kotlin" / "com" / "thinh1234" / "passguard_apk_installer"
+    manifest = (ext_root / "android" / "src" / "main" / "AndroidManifest.xml").read_text(encoding="utf-8")
     assert (ext_root / "pubspec.yaml").exists()
-    assert (ext_root / "android" / "src" / "main" / "kotlin" / "com" / "thinh1234" / "passguard_apk_installer" / "PassguardApkInstallerPlugin.kt").exists()
+    assert (kotlin_dir / "PassguardApkInstallerPlugin.kt").exists()
+    assert (kotlin_dir / "PassguardApkFileProvider.kt").exists()
+    assert 'android:name="com.thinh1234.passguard_apk_installer.PassguardApkFileProvider"' in manifest
+    assert 'android:name="androidx.core.content.FileProvider"' not in manifest
 
 
 def test_is_newer_version_uses_current_version_default():

@@ -3,7 +3,7 @@
 
     <application>
         <provider
-            android:name="androidx.core.content.FileProvider"
+            android:name="com.thinh1234.passguard_apk_installer.PassguardApkFileProvider"
             android:authorities="${applicationId}.passguard_apk_installer.fileprovider"
             android:exported="false"
             android:grantUriPermissions="true">
