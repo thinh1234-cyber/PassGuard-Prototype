@@ -11,7 +11,10 @@ class Entry(BaseModel):
     title: str
     url: str = ""
     notes: str = ""
+    updated_at: str = ""
+    deleted_at: str = ""
     accounts: List[Account] = Field(default_factory=list)
 
 class Vault(BaseModel):
     entries: List[Entry] = []
+    trash: List[Entry] = Field(default_factory=list)

@@ -18,10 +18,12 @@ release/
 *.keystore
 key.properties
 
-# PassGuard Prototype vaults (never commit encrypted vault material)
+# PassGuard Prototype vaults & local UI prefs (never commit)
 *.passguard
 *.passguard.bak*
 *.passguard.tmp
+settings.json
+settings.json.tmp
 
 # Local-only development notes / PRD / design references
 architecture.md

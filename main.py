@@ -4,10 +4,15 @@ import threading
 import flet as ft
 
 from src.pin_store import PinStore
+from src.settings_store import AppSettings, SettingsStore
 from src.storage import VaultStorage
 from src.ui.dashboard import Dashboard
 from src.ui.login_view import build_login_view
-from src.ui.theme import DARK_TOKENS, LIGHT_TOKENS, build_flet_theme, get_tokens
+from src.ui.theme import (
+    build_flet_theme,
+    get_tokens,
+    resolve_effective_mode,
+)
 from src.updater import cleanup_old_executable
 
 COLORS = getattr(ft, "Colors", None) or getattr(ft, "colors")
@@ -29,25 +34,42 @@ def main(page: ft.Page):
     except Exception:
         pass
 
+    storage = VaultStorage()
+    pin_store = PinStore(storage.filepath)
+    settings_store = SettingsStore(storage.filepath)
+    app_settings: AppSettings = settings_store.load()
+
+    def _effective_mode() -> str:
+        return resolve_effective_mode(
+            app_settings.theme_mode,
+            getattr(page, "platform_brightness", None),
+        )
+
+    def _apply_page_theme() -> None:
+        eff = _effective_mode()
+        active_tokens = get_tokens(eff, app_settings.accent)
+        page.theme = build_flet_theme(get_tokens("light", app_settings.accent))
+        page.dark_theme = build_flet_theme(get_tokens("dark", app_settings.accent))
+        if app_settings.theme_mode == "system":
+            page.theme_mode = ft.ThemeMode.SYSTEM
+        elif eff == "dark":
+            page.theme_mode = ft.ThemeMode.DARK
+        else:
+            page.theme_mode = ft.ThemeMode.LIGHT
+        page.bgcolor = active_tokens.bg
+
     page.title = "PassGuard Prototype"
-    page.theme = build_flet_theme(LIGHT_TOKENS)
-    page.dark_theme = build_flet_theme(DARK_TOKENS)
-    page.theme_mode = ft.ThemeMode.LIGHT
-    page.bgcolor = LIGHT_TOKENS.bg
     page.padding = 0
     page.spacing = 0
     page.vertical_alignment = ft.MainAxisAlignment.CENTER
     page.horizontal_alignment = ft.CrossAxisAlignment.CENTER
+    _apply_page_theme()
 
-    storage = VaultStorage()
-    pin_store = PinStore(storage.filepath)
     current_password = [None]
-    current_theme = ["light"]
 
     def show_login():
-        tokens = get_tokens(current_theme[0])
-        page.theme_mode = ft.ThemeMode.DARK if current_theme[0] == "dark" else ft.ThemeMode.LIGHT
-        page.bgcolor = tokens.bg
+        _apply_page_theme()
+        tokens = get_tokens(_effective_mode(), app_settings.accent)
 
         def on_unlocked(vault, password):
             current_password[0] = password
@@ -104,7 +126,7 @@ def main(page: ft.Page):
                 show_login()
                 return
 
-            tokens = get_tokens(current_theme[0])
+            tokens = get_tokens(_effective_mode(), app_settings.accent)
             page.controls.clear()
             page.bgcolor = tokens.bg
             page.add(ft.Text("PassGuard Prototype has shut down.", color=tokens.accent))
@@ -119,6 +141,23 @@ def main(page: ft.Page):
 
             threading.Timer(0.2, lambda: os._exit(0)).start()
 
+        def on_save_pin(new_pin: str):
+            if not current_password[0]:
+                raise ValueError("Current vault session is locked.")
+            pin_store.save_pin(new_pin, current_password[0])
+
+        def on_remove_pin():
+            pin_store.clear()
+
+        def on_preferences_change(**changes):
+            for key, value in changes.items():
+                if hasattr(app_settings, key):
+                    setattr(app_settings, key, value)
+            try:
+                settings_store.save(app_settings)
+            except Exception:
+                pass
+
         dashboard = Dashboard(
             vault,
             storage.filepath,
@@ -129,8 +168,17 @@ def main(page: ft.Page):
             on_import_vault_payload,
             on_verify_backups,
             on_shutdown,
-            initial_theme=current_theme[0],
-            on_theme_change=lambda mode: current_theme.__setitem__(0, mode),
+            initial_theme=_effective_mode(),
+            initial_theme_mode=app_settings.theme_mode,
+            initial_accent=app_settings.accent,
+            initial_sort_mode=app_settings.default_sort,
+            initial_idle_lock_seconds=app_settings.idle_lock_seconds,
+            initial_clipboard_clear_seconds=app_settings.clipboard_clear_seconds,
+            on_theme_change=lambda mode: on_preferences_change(theme_mode=mode),
+            on_preferences_change=on_preferences_change,
+            pin_store=pin_store,
+            on_save_pin=on_save_pin,
+            on_remove_pin=on_remove_pin,
         )
         page.add(dashboard)
 

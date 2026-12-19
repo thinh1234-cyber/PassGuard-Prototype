@@ -351,7 +351,7 @@ def open_generator_dialog(
     )
 
     dialog = ft.AlertDialog(
-        modal=True,
+        modal=False,
         bgcolor=tokens.surface,
         title=ft.Row(
             [

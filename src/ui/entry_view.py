@@ -16,9 +16,12 @@ from src.ui.theme import (
     ThemeTokens,
     border_all,
     flet_button,
+    ghost_button_style,
     icon_or,
+    outlined_button_style,
     padding_only,
     padding_symmetric,
+    primary_button_style,
 )
 
 
@@ -42,16 +45,52 @@ def find_reused_passwords(vault: Vault) -> set[str]:
     return {pwd for pwd, count in counts.items() if count >= 2}
 
 
+SORT_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("title_asc", "Name A → Z"),
+    ("title_desc", "Name Z → A"),
+    ("accounts_desc", "Most accounts"),
+    ("weakest_first", "Weakest first"),
+    ("updated_desc", "Recently updated"),
+)
+
+_SORT_LABEL_BY_MODE = dict(SORT_OPTIONS)
+
+
+def sort_label(sort_mode: str) -> str:
+    return _SORT_LABEL_BY_MODE.get(sort_mode, "Name A → Z")
+
+
+def count_vault_health(vault: Vault) -> tuple[int, int]:
+    """Return (weak_entries_count, reused_entries_count) for vault health overview."""
+    reused = find_reused_passwords(vault)
+    weak_count = 0
+    reused_count = 0
+    for entry in vault.entries:
+        if any(password_strength(acc.password)[2] in {"weak", "empty"} for acc in entry.accounts):
+            weak_count += 1
+        if any(bool(acc.password) and acc.password in reused for acc in entry.accounts):
+            reused_count += 1
+    return weak_count, reused_count
+
+
+def _entry_weakest_ratio(entry: Entry) -> float:
+    if not entry.accounts:
+        return 0.0
+    return min(password_strength(acc.password)[0] for acc in entry.accounts)
+
+
 def filter_and_sort_entries(
     entries: list[Entry],
     query: str = "",
     filter_mode: str = "all",
     reused_passwords: set[str] | None = None,
+    sort_mode: str = "title_asc",
 ) -> list[Entry]:
-    """Filter entries by search query and security mode, then sort A-Z by title."""
+    """Filter entries by search query and security mode, then apply sort_mode."""
     normalized_query = (query or "").strip().lower()
     reused = reused_passwords or set()
     mode = (filter_mode or "all").strip().lower()
+    sort_key = (sort_mode or "title_asc").strip().lower()
 
     matched: list[Entry] = []
     for entry in entries:
@@ -81,7 +120,17 @@ def filter_and_sort_entries(
 
         matched.append(entry)
 
-    matched.sort(key=lambda item: (item.title or "").lower())
+    if sort_key == "title_desc":
+        matched.sort(key=lambda item: (item.title or "").lower(), reverse=True)
+    elif sort_key == "accounts_desc":
+        matched.sort(key=lambda item: (-len(item.accounts), (item.title or "").lower()))
+    elif sort_key == "weakest_first":
+        matched.sort(key=lambda item: (_entry_weakest_ratio(item), (item.title or "").lower()))
+    elif sort_key == "updated_desc":
+        # Entries with empty updated_at naturally sort after ISO-8601 timestamps.
+        matched.sort(key=lambda item: (item.updated_at or "", (item.title or "").lower()), reverse=True)
+    else:
+        matched.sort(key=lambda item: (item.title or "").lower())
     return matched
 
 
@@ -268,6 +317,7 @@ def _build_editable_account_card(
     account: Account,
     tokens: ThemeTokens,
     *,
+    is_mobile: bool,
     is_reused: bool,
     on_update_account: Callable,
     on_remove_account: Callable,
@@ -288,7 +338,7 @@ def _build_editable_account_card(
         label="Username / Email",
         value=account.username,
         text_style=ft.TextStyle(font_family=MONO_FONT, size=14, color=tokens.text),
-        border_color=tokens.outline,
+        border_color=tokens.divider,
         focused_border_color=tokens.accent,
         bgcolor=tokens.surface,
         border_radius=8,
@@ -301,12 +351,31 @@ def _build_editable_account_card(
         password=True,
         can_reveal_password=True,
         text_style=ft.TextStyle(font_family=MONO_FONT, size=14, color=tokens.text),
-        border_color=tokens.outline,
+        border_color=tokens.divider,
         focused_border_color=tokens.accent,
         bgcolor=tokens.surface,
         border_radius=8,
         on_change=_on_password_change,
         expand=True,
+    )
+
+    remove_control: ft.Control = (
+        ft.IconButton(
+            icon=icon_or("DELETE_OUTLINE", ICONS.DELETE_OUTLINE),
+            icon_color=tokens.danger,
+            icon_size=20,
+            tooltip="Remove account",
+            on_click=lambda _e, acc=account: on_remove_account(acc),
+            width=36,
+            height=36,
+        )
+        if is_mobile
+        else ft.TextButton(
+            content="Remove Account",
+            icon=icon_or("DELETE_OUTLINE", ICONS.DELETE_OUTLINE),
+            style=ft.ButtonStyle(color=tokens.danger),
+            on_click=lambda _e, acc=account: on_remove_account(acc),
+        )
     )
 
     header = ft.Row(
@@ -324,48 +393,62 @@ def _build_editable_account_card(
                 spacing=8,
                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
             ),
-            ft.TextButton(
-                content="Remove Account",
-                icon=icon_or("DELETE_OUTLINE", ICONS.DELETE_OUTLINE),
-                style=ft.ButtonStyle(color=tokens.danger),
-                on_click=lambda _e, acc=account: on_remove_account(acc),
-            ),
+            remove_control,
         ],
         alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
         vertical_alignment=ft.CrossAxisAlignment.CENTER,
     )
 
-    password_row = ft.Row(
-        [
-            password_field,
-            ft.OutlinedButton(
-                content="Generate",
-                icon=icon_or("AUTO_FIX_HIGH", ICONS.REFRESH),
-                on_click=lambda _e, acc=account, fld=password_field: on_open_generator(acc, fld),
-                style=ft.ButtonStyle(
-                    color=tokens.accent,
-                    side=ft.BorderSide(1, tokens.accent),
-                    shape=ft.RoundedRectangleBorder(radius=8),
+    if is_mobile:
+        # Give password input full horizontal width on narrow phones.
+        password_section: ft.Control = ft.Column(
+            [
+                password_field,
+                ft.Row(
+                    [
+                        ft.Container(content=meter_holder, expand=True),
+                        ft.TextButton(
+                            content="Generate",
+                            icon=icon_or("AUTO_FIX_HIGH", ICONS.REFRESH),
+                            on_click=lambda _e, acc=account, fld=password_field: on_open_generator(acc, fld),
+                            style=ft.ButtonStyle(
+                                color=tokens.accent,
+                                padding=padding_symmetric(horizontal=8, vertical=0),
+                            ),
+                        ),
+                    ],
+                    spacing=8,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
                 ),
-            ),
-        ],
-        spacing=8,
-        vertical_alignment=ft.CrossAxisAlignment.CENTER,
-    )
+            ],
+            spacing=6,
+            tight=True,
+        )
+        card_body = [header, username_field, password_section]
+    else:
+        password_row = ft.Row(
+            [
+                password_field,
+                ft.OutlinedButton(
+                    content="Generate",
+                    icon=icon_or("AUTO_FIX_HIGH", ICONS.REFRESH),
+                    on_click=lambda _e, acc=account, fld=password_field: on_open_generator(acc, fld),
+                    style=outlined_button_style(tokens, accent=True),
+                ),
+            ],
+            spacing=8,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        )
+        card_body = [header, username_field, password_row, meter_holder]
 
     return ft.Container(
         bgcolor=tokens.surface,
-        border=border_all(1, tokens.outline),
+        border=border_all(1, tokens.warning_border if is_reused else tokens.divider),
         border_radius=12,
-        padding=padding_symmetric(horizontal=16, vertical=14),
+        padding=padding_symmetric(horizontal=12 if is_mobile else 14, vertical=10 if is_mobile else 10),
         content=ft.Column(
-            [
-                header,
-                username_field,
-                password_row,
-                meter_holder,
-            ],
-            spacing=10,
+            card_body,
+            spacing=8,
             tight=True,
         ),
     )
@@ -393,7 +476,7 @@ def build_entry_detail_view(
     register_dirty_badge: Callable[[ft.Control], None] | None = None,
 ) -> ft.Container:
     """Build the Entry Detail panel in either View Mode or Edit Mode."""
-    outer_pad = padding_symmetric(horizontal=14 if is_mobile else 28, vertical=16 if is_mobile else 24)
+    outer_pad = padding_symmetric(horizontal=12 if is_mobile else 20, vertical=12 if is_mobile else 14)
     title_text = (entry.title or "").strip() or "Untitled entry"
 
     if not edit_mode:
@@ -419,11 +502,7 @@ def build_entry_detail_view(
                     content="Edit",
                     icon=icon_or("EDIT", ICONS.EDIT),
                     on_click=on_toggle_edit,
-                    style=ft.ButtonStyle(
-                        color=tokens.text,
-                        side=ft.BorderSide(1, tokens.outline),
-                        shape=ft.RoundedRectangleBorder(radius=8),
-                    ),
+                    style=outlined_button_style(tokens),
                 ),
                 ft.IconButton(
                     icon=icon_or("DELETE_OUTLINE", ICONS.DELETE_OUTLINE),
@@ -538,8 +617,8 @@ def build_entry_detail_view(
             expand=True,
             content=ft.Column(
                 body_controls,
-                spacing=14,
-                scroll=ft.ScrollMode.AUTO,
+                spacing=10 if not is_mobile else 12,
+                scroll=ft.ScrollMode.HIDDEN,
             ),
         )
 
@@ -588,19 +667,14 @@ def build_entry_detail_view(
             ft.TextButton(
                 content="Cancel",
                 on_click=on_cancel_edit,
-                style=ft.ButtonStyle(color=tokens.muted),
+                style=ghost_button_style(tokens),
             ),
             flet_button(
                 "Save changes",
                 icon=icon_or("SAVE", ICONS.SAVE),
                 on_click=on_save,
-                bgcolor=tokens.accent,
-                color=tokens.on_accent,
-                elevation=0,
-                style=ft.ButtonStyle(
-                    shape=ft.RoundedRectangleBorder(radius=8),
-                    padding=padding_symmetric(horizontal=16, vertical=0),
-                ),
+                height=40,
+                style=primary_button_style(tokens),
             ),
         ],
         spacing=8,
@@ -621,31 +695,36 @@ def build_entry_detail_view(
     title_field = ft.TextField(
         label="Platform / Title",
         value=entry.title,
-        border_color=tokens.outline,
+        border_color=tokens.divider,
         focused_border_color=tokens.accent,
         bgcolor=tokens.surface,
         border_radius=8,
+        dense=True,
         on_change=lambda e: on_update_entry("title", e.control.value),
+        expand=not is_mobile,
     )
     url_field = ft.TextField(
         label="URL",
         value=entry.url,
-        border_color=tokens.outline,
+        border_color=tokens.divider,
         focused_border_color=tokens.accent,
         bgcolor=tokens.surface,
         border_radius=8,
+        dense=True,
         on_change=lambda e: on_update_entry("url", e.control.value),
+        expand=not is_mobile,
     )
     notes_field = ft.TextField(
         label="Notes",
         value=entry.notes,
         multiline=True,
-        min_lines=3,
-        max_lines=6,
-        border_color=tokens.outline,
+        min_lines=2 if not is_mobile else 3,
+        max_lines=4 if not is_mobile else 6,
+        border_color=tokens.divider,
         focused_border_color=tokens.accent,
         bgcolor=tokens.surface,
         border_radius=8,
+        dense=True,
         on_change=lambda e: on_update_entry("notes", e.control.value),
     )
 
@@ -654,6 +733,7 @@ def build_entry_detail_view(
             idx,
             acc,
             tokens,
+            is_mobile=is_mobile,
             is_reused=bool(acc.password) and acc.password in reused_passwords,
             on_update_account=on_update_account,
             on_remove_account=on_remove_account,
@@ -666,12 +746,91 @@ def build_entry_detail_view(
         content="Add account",
         icon=icon_or("ADD", ICONS.ADD),
         on_click=on_add_account,
-        style=ft.ButtonStyle(
-            color=tokens.accent,
-            side=ft.BorderSide(1, tokens.accent),
-            shape=ft.RoundedRectangleBorder(radius=8),
+        style=outlined_button_style(tokens, accent=True),
+    )
+
+    meta_fields: list[ft.Control] = (
+        [title_field, url_field, notes_field]
+        if is_mobile
+        else [ft.Row([title_field, url_field], spacing=10), notes_field]
+    )
+    meta_card = ft.Container(
+        bgcolor=tokens.surface,
+        border=border_all(1, tokens.divider),
+        border_radius=12,
+        padding=padding_symmetric(horizontal=12 if is_mobile else 14, vertical=10 if is_mobile else 12),
+        content=ft.Column(
+            meta_fields,
+            spacing=10,
+            tight=True,
         ),
     )
+
+    if is_mobile:
+        # Mobile Edit Mode: avoid duplicating the top bar title/avatar and pin Save/Cancel at the bottom.
+        scroll_body = ft.Container(
+            bgcolor=tokens.bg,
+            padding=padding_only(left=12, right=12, top=10, bottom=14),
+            expand=True,
+            content=ft.Column(
+                [
+                    ft.Row(
+                        [
+                            ft.Text(
+                                "Edit details",
+                                size=13,
+                                weight=ft.FontWeight.W_600,
+                                color=tokens.muted,
+                            ),
+                            dirty_badge,
+                        ],
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                    meta_card,
+                    ft.Text(
+                        f"Accounts ({len(entry.accounts)})",
+                        size=13,
+                        weight=ft.FontWeight.W_600,
+                        color=tokens.muted,
+                    ),
+                    *editable_cards,
+                    ft.Row([add_account_btn], alignment=ft.MainAxisAlignment.START),
+                ],
+                spacing=12,
+                scroll=ft.ScrollMode.HIDDEN,
+            ),
+        )
+        sticky_bar = ft.Container(
+            bgcolor=tokens.surface,
+            border=ft.Border(top=ft.BorderSide(1, tokens.divider)),
+            padding=padding_symmetric(horizontal=12, vertical=10),
+            content=ft.Row(
+                [
+                    ft.OutlinedButton(
+                        content="Cancel",
+                        on_click=on_cancel_edit,
+                        expand=True,
+                        style=outlined_button_style(tokens),
+                        height=44,
+                    ),
+                    flet_button(
+                        "Save changes",
+                        icon=icon_or("SAVE", ICONS.SAVE),
+                        on_click=on_save,
+                        expand=True,
+                        height=44,
+                        style=primary_button_style(tokens),
+                    ),
+                ],
+                spacing=10,
+            ),
+        )
+        return ft.Container(
+            bgcolor=tokens.bg,
+            expand=True,
+            content=ft.Column([scroll_body, sticky_bar], spacing=0, expand=True),
+        )
 
     return ft.Container(
         bgcolor=tokens.bg,
@@ -681,27 +840,17 @@ def build_entry_detail_view(
             [
                 edit_header,
                 ft.Divider(color=tokens.divider, height=1),
-                ft.Container(
-                    bgcolor=tokens.surface,
-                    border=border_all(1, tokens.outline),
-                    border_radius=12,
-                    padding=padding_symmetric(horizontal=16, vertical=16),
-                    content=ft.Column(
-                        [title_field, url_field, notes_field],
-                        spacing=12,
-                        tight=True,
-                    ),
-                ),
+                meta_card,
                 ft.Text(
                     f"Accounts ({len(entry.accounts)})",
-                    size=13,
+                    size=12,
                     weight=ft.FontWeight.W_600,
                     color=tokens.muted,
                 ),
                 *editable_cards,
                 ft.Row([add_account_btn], alignment=ft.MainAxisAlignment.START),
             ],
-            spacing=14,
-            scroll=ft.ScrollMode.AUTO,
+            spacing=10,
+            scroll=ft.ScrollMode.HIDDEN,
         ),
     )

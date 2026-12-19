@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime, timezone
 import hashlib
 import inspect
 import os
@@ -14,17 +15,35 @@ from src.models import Account, Entry, Vault
 from src.passwords import generate_password
 from src.ui.components import avatar_badge, build_confirm_dialog
 from src.ui.entry_view import (
+    SORT_OPTIONS,
     build_entry_detail_view,
+    count_vault_health,
     filter_and_sort_entries,
     find_reused_passwords,
+    sort_label,
 )
 from src.ui.generator_dialog import build_generator_content, open_generator_dialog
+from src.ui.settings_view import (
+    build_settings_view as render_settings_view,
+    open_change_password_dialog,
+    open_pin_setup_dialog,
+    open_trash_dialog,
+    open_vault_health_dialog,
+)
 from src.ui.theme import (
     COLORS,
+    DEFAULT_ACCENT,
     ICONS,
     LIGHT_TOKENS,
     MONO_FONT,
+    build_flet_theme,
     get_tokens,
+    normalize_accent,
+    normalize_theme_mode,
+    outlined_button_style,
+    primary_button_style,
+    resolve_effective_mode,
+    smooth_anim,
     tokens_to_legacy_palette,
 )
 from src.update_checker import check_for_update_auto, github_releases_url
@@ -42,8 +61,8 @@ BG = SURFACE = SURFACE_LOW = SURFACE_HIGH = SURFACE_HIGHEST = TEXT = MUTED = OUT
 SHELL = SIDEBAR = BORDER = WARNING_BG = WARNING_BORDER = ACCENT_SOFT = "#000000"
 
 
-def apply_palette(mode="light"):
-    tokens = get_tokens(mode)
+def apply_palette(mode="light", accent=DEFAULT_ACCENT):
+    tokens = get_tokens(mode, accent)
     globals().update(tokens_to_legacy_palette(tokens))
 
 
@@ -134,12 +153,27 @@ class Dashboard(ft.Container):
         on_verify_backups=None,
         on_shutdown=None,
         initial_theme="light",
+        initial_theme_mode=None,
+        initial_accent=DEFAULT_ACCENT,
+        initial_sort_mode="title_asc",
+        initial_idle_lock_seconds=None,
+        initial_clipboard_clear_seconds=15,
         on_theme_change=None,
+        on_preferences_change=None,
+        pin_store=None,
+        on_save_pin=None,
+        on_remove_pin=None,
     ):
+        self.ui_theme_mode = normalize_theme_mode(initial_theme_mode or initial_theme)
+        self.ui_accent = normalize_accent(initial_accent)
         self.ui_theme = initial_theme if initial_theme in ("light", "dark") else "light"
         self.on_theme_change = on_theme_change
-        self.tokens = get_tokens(self.ui_theme)
-        apply_palette(self.ui_theme)
+        self.on_preferences_change = on_preferences_change
+        self.pin_store = pin_store
+        self.on_save_pin = on_save_pin
+        self.on_remove_pin = on_remove_pin
+        self.tokens = get_tokens(self.ui_theme, self.ui_accent)
+        apply_palette(self.ui_theme, self.ui_accent)
         super().__init__(expand=True, bgcolor=BG)
         self.vault = vault
         self.vault_filepath = vault_filepath
@@ -158,6 +192,7 @@ class Dashboard(ft.Container):
         self.show_generator = False
         self.edit_mode = False
         self.filter_mode = "all"
+        self.sort_mode = initial_sort_mode or "title_asc"
         self.search_query = ""
         self.pending_import_path = None
         self.pending_import_payload = None
@@ -170,7 +205,9 @@ class Dashboard(ft.Container):
         self.is_dirty = False
         self.is_busy = False
         self.busy_message = ""
-        self.idle_lock_seconds = int(os.environ.get("LUUPASS_IDLE_LOCK_SECONDS", "300"))
+        default_idle = int(os.environ.get("LUUPASS_IDLE_LOCK_SECONDS", "300"))
+        self.idle_lock_seconds = int(initial_idle_lock_seconds) if initial_idle_lock_seconds is not None else default_idle
+        self.clipboard_clear_seconds = int(initial_clipboard_clear_seconds or 15)
         self._layout_initialized = False
         self._entry_list_view = None
         self._search_input = None
@@ -200,7 +237,9 @@ class Dashboard(ft.Container):
         page = self.get_page()
         if page is not None:
             try:
-                page.on_keyboard_event = None
+                # Only clear our own handler; login_view may already have mounted a new one on lock.
+                if getattr(page, "on_keyboard_event", None) == self.handle_keyboard_shortcut:
+                    page.on_keyboard_event = None
             except Exception:
                 pass
         self.clear_clipboard_now()
@@ -420,6 +459,7 @@ class Dashboard(ft.Container):
             self.selected_entry.title = restored.title
             self.selected_entry.url = restored.url
             self.selected_entry.notes = restored.notes
+            self.selected_entry.updated_at = restored.updated_at
             self.selected_entry.accounts = restored.accounts
 
         self.is_dirty = False
@@ -430,6 +470,8 @@ class Dashboard(ft.Container):
         if not self.is_dirty:
             return
 
+        if self.selected_entry is not None:
+            self.selected_entry.updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
         self.on_save(self.vault)
         self.is_dirty = False
         self.selected_entry_snapshot = self.selected_entry.model_dump_json() if self.selected_entry else None
@@ -500,6 +542,7 @@ class Dashboard(ft.Container):
             query=self.search_query,
             filter_mode=self.filter_mode,
             reused_passwords=reused,
+            sort_mode=self.sort_mode,
         )
 
     def _copy_sync(self, val):
@@ -562,7 +605,7 @@ class Dashboard(ft.Container):
             for idx, acc in enumerate(accounts)
         ]
         dialog = ft.AlertDialog(
-            modal=True,
+            modal=False,
             bgcolor=SURFACE,
             title=ft.Text(f"Copy password — {entry.title or 'Untitled'}", color=TEXT, size=16),
             content=ft.Container(width=340, content=ft.Column(rows, tight=True, spacing=2)),
@@ -575,6 +618,57 @@ class Dashboard(ft.Container):
         self.record_activity()
         self.filter_mode = mode
         self.refresh()
+
+    def set_sort_mode(self, mode):
+        self.record_activity()
+        if mode != self.sort_mode:
+            self.sort_mode = mode
+            if self.on_preferences_change:
+                self.on_preferences_change(default_sort=mode)
+            self.refresh()
+
+    def set_idle_lock_seconds(self, seconds: int):
+        self.record_activity()
+        self.idle_lock_seconds = int(seconds)
+        if self.on_preferences_change:
+            self.on_preferences_change(idle_lock_seconds=self.idle_lock_seconds)
+        self.reset_idle_lock_timer()
+        self.refresh()
+
+    def set_clipboard_clear_seconds(self, seconds: int):
+        self.record_activity()
+        self.clipboard_clear_seconds = int(seconds)
+        if self.on_preferences_change:
+            self.on_preferences_change(clipboard_clear_seconds=self.clipboard_clear_seconds)
+        self.refresh()
+
+    def open_vault_with_filter(self, filter_mode: str):
+        self.record_activity()
+        self.show_settings = False
+        self.show_generator = False
+        self.edit_mode = False
+        self.filter_mode = filter_mode
+        self.capture_entry_snapshot(None)
+        self.refresh()
+
+    def show_vault_health_popup(self, filter_mode: str):
+        self.record_activity()
+        reused = find_reused_passwords(self.vault)
+        matched = filter_and_sort_entries(
+            self.vault.entries,
+            query="",
+            filter_mode=filter_mode,
+            reused_passwords=reused,
+            sort_mode=self.sort_mode,
+        )
+        open_vault_health_dialog(
+            tokens=self.tokens,
+            filter_key=filter_mode,
+            entries=matched,
+            show_dialog=self.show_dialog,
+            close_dialog=self.close_dialog,
+            on_select_entry=self.select_entry,
+        )
 
     def open_generator(self, e=None):
         self.record_activity()
@@ -635,10 +729,12 @@ class Dashboard(ft.Container):
 
     def text_button(self, label, icon, on_click, selected=False):
         return ft.Container(
-            height=48,
+            height=46,
             border_radius=8,
             bgcolor=PRIMARY_CONTAINER if selected else None,
             padding=padding_symmetric(horizontal=12, vertical=8),
+            ink=True,
+            animate=smooth_anim(140),
             on_click=on_click,
             content=ft.Row(
                 [
@@ -661,19 +757,18 @@ class Dashboard(ft.Container):
         )
 
     def command_button(self, label, icon, on_click, primary=False, expand=False):
+        style = (
+            primary_button_style(self.tokens, padding=padding_symmetric(horizontal=14, vertical=0))
+            if primary
+            else outlined_button_style(self.tokens, padding=padding_symmetric(horizontal=14, vertical=0))
+        )
         return flet_button(
             label,
             icon=icon,
             on_click=on_click,
             expand=expand,
-            height=48,
-            elevation=0,
-            color=ON_PRIMARY if primary else TEXT,
-            bgcolor=PRIMARY_CONTAINER if primary else SURFACE_HIGH,
-            style=ft.ButtonStyle(
-                shape=ft.RoundedRectangleBorder(radius=8),
-                padding=padding_symmetric(horizontal=14, vertical=0),
-            ),
+            height=42,
+            style=style,
         )
 
     def search_field(self):
@@ -744,6 +839,8 @@ class Dashboard(ft.Container):
                 padding=padding_symmetric(horizontal=12, vertical=6),
                 border_radius=999,
                 bgcolor=PRIMARY if active else SURFACE_LOW,
+                ink=True,
+                animate=smooth_anim(140),
                 on_click=lambda e, m=mode: self.set_filter_mode(m),
                 content=ft.Text(
                     label,
@@ -753,13 +850,47 @@ class Dashboard(ft.Container):
                 ),
             )
 
+        is_custom_sort = self.sort_mode != "title_asc"
+        sort_menu = ft.PopupMenuButton(
+            tooltip=f"Sort: {sort_label(self.sort_mode)}",
+            items=[
+                ft.PopupMenuItem(
+                    content=label,
+                    checked=(self.sort_mode == mode),
+                    on_click=lambda _e, m=mode: self.set_sort_mode(m),
+                )
+                for mode, label in SORT_OPTIONS
+            ],
+            content=ft.Container(
+                width=32,
+                height=30,
+                border_radius=8,
+                bgcolor=ACCENT_SOFT if is_custom_sort else None,
+                alignment=alignment_center(),
+                animate=smooth_anim(140),
+                content=ft.Icon(
+                    icon_or("SWAP_VERT", ICONS.LIST),
+                    size=18,
+                    color=PRIMARY if is_custom_sort else MUTED,
+                ),
+            ),
+        )
+
         return ft.Row(
             [
-                chip("all", "All"),
-                chip("weak", "Weak"),
-                chip("reused", "Reused"),
+                ft.Row(
+                    [
+                        chip("all", "All"),
+                        chip("weak", "Weak"),
+                        chip("reused", "Reused"),
+                    ],
+                    spacing=6,
+                    tight=True,
+                ),
+                ft.Container(expand=True),
+                sort_menu,
             ],
-            spacing=6,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
         )
 
     def build_entry_tile(self, entry):
@@ -770,6 +901,8 @@ class Dashboard(ft.Container):
             bgcolor=ACCENT_SOFT if selected else SURFACE,
             border=border_all(1, PRIMARY if selected else BORDER),
             padding=padding_only(left=10, right=6, top=8, bottom=8),
+            ink=True,
+            animate=smooth_anim(140),
             on_click=lambda e, entry=entry: self.select_entry(entry),
             content=ft.Row(
                 [
@@ -836,18 +969,27 @@ class Dashboard(ft.Container):
     def _update_entry_list_only(self):
         list_view = self._entry_list_view
         if list_view is not None and getattr(list_view, "page", None):
-            list_view.controls = self._entry_list_controls()
-            list_view.update()
-            return
+            inner_col = getattr(list_view, "content", None)
+            if isinstance(inner_col, ft.Column):
+                inner_col.controls = self._entry_list_controls()
+                inner_col.update()
+                return
+            if hasattr(list_view, "controls"):
+                list_view.controls = self._entry_list_controls()
+                list_view.update()
+                return
         self.refresh()
 
     def build_list_panel(self, mobile=False):
         list_controls = self._entry_list_controls()
-        self._entry_list_view = ft.ListView(
-            list_controls,
-            spacing=8,
-            padding=padding_only(top=4, bottom=72 if mobile else 8),
+        self._entry_list_view = ft.Container(
             expand=True,
+            padding=padding_only(top=4, bottom=72 if mobile else 8),
+            content=ft.Column(
+                list_controls,
+                spacing=8,
+                scroll=ft.ScrollMode.HIDDEN,
+            ),
         )
 
         header_controls = []
@@ -934,7 +1076,7 @@ class Dashboard(ft.Container):
                             spacing=4,
                         ),
                     ),
-                    ft.Container(expand=True, padding=padding_only(left=14, right=14, top=14, bottom=12), bgcolor=BG, content=self.build_detail_panel()),
+                    ft.Container(expand=True, padding=0, bgcolor=BG, content=self.build_detail_panel()),
                 ],
                 expand=True,
                 spacing=0,
@@ -1071,8 +1213,9 @@ class Dashboard(ft.Container):
             )
 
         reused = find_reused_passwords(self.vault)
+        current_entry = self.selected_entry
         return build_entry_detail_view(
-            self.selected_entry,
+            current_entry,
             self.tokens,
             edit_mode=self.edit_mode,
             is_dirty=self.is_dirty,
@@ -1081,10 +1224,10 @@ class Dashboard(ft.Container):
             on_toggle_edit=self.toggle_edit_mode,
             on_cancel_edit=self.cancel_entry_edit,
             on_save=self.save_current_entry,
-            on_delete=self.delete_entry,
-            on_add_account=self.add_account,
-            on_remove_account=self.remove_account,
-            on_update_entry=self.update_entry_field,
+            on_delete=lambda _e=None, entry=current_entry: self.delete_entry(entry),
+            on_add_account=lambda _e=None, entry=current_entry: self.add_account(entry),
+            on_remove_account=lambda acc, entry=current_entry: self.remove_account(entry, acc),
+            on_update_entry=lambda field, value, entry=current_entry: self.update_entry_field(entry, field, value),
             on_update_account=self.update_account_field,
             on_copy=self._copy_sync,
             on_open_url=self._open_url_sync,
@@ -1235,99 +1378,129 @@ class Dashboard(ft.Container):
         export_to_folder_btn = self.command_button("Export to Folder", ICONS.DOWNLOAD, self.export_to_path)
         save_as_btn = self.command_button("Export Vault", ICONS.SAVE, self.save_as_export, primary=True)
         import_btn = self.command_button("Import Vault", ICONS.UPLOAD, self.pick_import_vault)
-        verify_backups_btn = self.command_button("Verify Backups", ICONS.CHECK_CIRCLE, self.run_backup_diagnostics)
-        check_updates_btn = self.command_button("Check Updates", icon_or("UPDATE", icon_or("REFRESH", ICONS.SETTINGS)), self.check_updates)
-        theme_btn = self.command_button("Toggle Light/Dark Mode", ICONS.PALETTE, self.toggle_theme)
-        current_pass_field = self.styled_text_field("Current Password", "", lambda e: None, expand=True, password=True, can_reveal_password=True)
-        new_pass_field = self.styled_text_field("New Password", "", lambda e: None, expand=True, password=True, can_reveal_password=True)
-        confirm_pass_field = self.styled_text_field("Confirm New Password", "", lambda e: None, expand=True, password=True, can_reveal_password=True)
+        verify_backups_btn = ft.OutlinedButton(
+            content="Verify backups",
+            icon=ICONS.CHECK_CIRCLE,
+            on_click=self.run_backup_diagnostics,
+            style=outlined_button_style(self.tokens),
+        )
+        check_updates_btn = ft.OutlinedButton(
+            content="Check updates",
+            icon=icon_or("UPDATE", icon_or("REFRESH", ICONS.SETTINGS)),
+            on_click=self.check_updates,
+            style=outlined_button_style(self.tokens, accent=True),
+        )
 
-        def change_pass_clicked(e):
+        def submit_password_change(current_val: str, new_val: str, confirm_val: str) -> bool:
             self.record_activity()
-            if not current_pass_field.value or not new_pass_field.value or not confirm_pass_field.value:
+            if not current_val or not new_val or not confirm_val:
                 self.show_snack("Please fill all password fields.", bgcolor=ERROR)
-                return
-            if new_pass_field.value != confirm_pass_field.value:
+                return False
+            if new_val != confirm_val:
                 self.show_snack("New password confirmation does not match.", bgcolor=ERROR)
-                return
-            if len(new_pass_field.value) < 8:
+                return False
+            if len(new_val) < 8:
                 self.show_snack("New password must be at least 8 characters.", bgcolor=ERROR)
-                return
-
+                return False
             try:
-                self.on_change_password(current_pass_field.value, new_pass_field.value, self.vault)
+                self.on_change_password(current_val, new_val, self.vault)
                 self.is_dirty = False
                 self.selected_entry_snapshot = self.selected_entry.model_dump_json() if self.selected_entry else None
                 self.selected_entry_is_new = False
-                for field in (current_pass_field, new_pass_field, confirm_pass_field):
-                    field.value = ""
-                    if getattr(field, "page", None):
-                        field.update()
                 self.show_snack("Password Changed Successfully!", bgcolor=SUCCESS)
+                self.refresh()
+                return True
             except Exception as ex:
                 self.show_snack(f"Password change failed: {ex}", bgcolor=ERROR)
+                return False
 
-        def settings_group(title, controls):
-            return ft.Container(
-                padding=16,
-                border_radius=8,
-                bgcolor=SURFACE,
-                border=border_all(1, BORDER),
-                content=ft.Column([self.section_title(title), *controls], spacing=12),
+        def handle_open_change_password(_e=None):
+            open_change_password_dialog(
+                tokens=self.tokens,
+                show_dialog=self.show_dialog,
+                close_dialog=self.close_dialog,
+                on_submit=submit_password_change,
             )
 
-        appearance_actions = ft.Column([theme_btn, check_updates_btn], spacing=8) if self.is_mobile else ft.Row([theme_btn, check_updates_btn], spacing=8)
-        password_group = settings_group(
-            "Change Master Password",
-            [
-                current_pass_field,
-                new_pass_field,
-                confirm_pass_field,
-                self.command_button("Change Password", ICONS.PASSWORD, change_pass_clicked, primary=True),
-            ],
+        pin_enabled = bool(self.pin_store and self.pin_store.exists())
+
+        def handle_save_pin(pin: str) -> bool:
+            try:
+                self.on_save_pin(pin)
+                self.show_snack("Quick PIN saved.", bgcolor=SUCCESS)
+                self.refresh()
+                return True
+            except Exception as ex:
+                self.show_snack(f"Could not save PIN: {ex}", bgcolor=ERROR)
+                return False
+
+        def handle_open_pin_setup(_e=None):
+            open_pin_setup_dialog(
+                tokens=self.tokens,
+                pin_enabled=pin_enabled,
+                show_dialog=self.show_dialog,
+                close_dialog=self.close_dialog,
+                on_save_pin=handle_save_pin,
+                is_mobile=self.is_mobile,
+            )
+
+        def handle_remove_pin(_e=None):
+            def confirm_remove(_ce=None):
+                self.close_dialog(dialog)
+                try:
+                    self.on_remove_pin()
+                    self.show_snack("Quick PIN removed.", bgcolor=SUCCESS)
+                    self.refresh()
+                except Exception as ex:
+                    self.show_snack(f"Could not remove PIN: {ex}", bgcolor=ERROR)
+
+            dialog = build_confirm_dialog(
+                title="Remove Quick PIN?",
+                message="You will need your master password to unlock this vault next time.",
+                confirm_label="Remove PIN",
+                on_confirm=confirm_remove,
+                on_cancel=lambda _ce=None: self.close_dialog(dialog),
+                tokens=self.tokens,
+                destructive=True,
+            )
+            self.show_dialog(dialog)
+
+        weak_count, reused_count = count_vault_health(self.vault)
+        return render_settings_view(
+            tokens=self.tokens,
+            app_version=APP_VERSION,
+            ui_theme=self.ui_theme,
+            theme_mode=self.ui_theme_mode,
+            accent=self.ui_accent,
+            is_mobile=self.is_mobile,
+            native_android=native_android,
+            pin_enabled=pin_enabled,
+            idle_lock_seconds=self.idle_lock_seconds,
+            clipboard_clear_seconds=self.clipboard_clear_seconds,
+            default_sort_mode=self.sort_mode,
+            weak_count=weak_count,
+            reused_count=reused_count,
+            trash_count=len(self.vault.trash),
+            vault_summary=self.vault_summary_text(),
+            export_path_field=self.export_path_field,
+            choose_export_path_btn=choose_export_path_btn,
+            export_to_folder_btn=export_to_folder_btn,
+            save_as_btn=save_as_btn,
+            import_btn=import_btn,
+            verify_backups_btn=verify_backups_btn,
+            check_updates_btn=check_updates_btn,
+            on_toggle_theme=self.toggle_theme,
+            on_set_theme_mode=self.set_theme_mode,
+            on_set_accent=self.set_accent,
+            on_set_idle_lock=self.set_idle_lock_seconds,
+            on_set_clipboard_clear=self.set_clipboard_clear_seconds,
+            on_set_sort_mode=self.set_sort_mode,
+            on_open_filter=self.show_vault_health_popup,
+            on_open_trash=self.open_trash_popup,
+            on_open_change_password=handle_open_change_password,
+            on_open_pin_setup=handle_open_pin_setup if self.on_save_pin is not None else None,
+            on_remove_pin=handle_remove_pin if self.on_remove_pin is not None else None,
         )
-        data_actions = [save_as_btn, import_btn] if native_android else [
-            ft.Row([self.export_path_field, choose_export_path_btn], spacing=8),
-            ft.Column([export_to_folder_btn, save_as_btn, import_btn], spacing=8)
-            if self.is_mobile else ft.Row([export_to_folder_btn, save_as_btn, import_btn], spacing=8),
-        ]
-        controls = []
-        if not self.is_mobile:
-            controls.append(ft.Row([ft.Icon(ICONS.SETTINGS, color=PRIMARY, size=28), ft.Text("Settings", color=TEXT, size=26, weight=ft.FontWeight.BOLD)], spacing=10))
-        controls.extend(
-            [
-                settings_group("Appearance", [ft.Text(f"PassGuard Prototype v{APP_VERSION}", color=MUTED, size=13), appearance_actions]),
-                password_group,
-                settings_group(
-                    "Data Management",
-                    [
-                        ft.Text("Import validates decrypt and data structure before replacing this vault.", color=MUTED, size=13),
-                        *data_actions,
-                    ],
-                ),
-                settings_group(
-                    "Vault Diagnostics",
-                    [
-                        ft.Text(self.vault_summary_text(), color=MUTED, size=13, selectable=True),
-                        verify_backups_btn,
-                    ],
-                ),
-                ft.Container(
-                    padding=12,
-                    border_radius=8,
-                    bgcolor=WARNING_BG,
-                    border=border_all(1, WARNING_BORDER),
-                    content=ft.Row(
-                        [
-                            ft.Icon(ICONS.WARNING, color=ERROR, size=20),
-                            ft.Text("Do not unlock real vault data on a device that may still be infected.", color=ERROR, size=13, expand=True),
-                        ],
-                        spacing=10,
-                    ),
-                ),
-            ]
-        )
-        return ft.ListView(controls, expand=True, spacing=12, padding=padding_only(bottom=12), cache_extent=720)
 
     def vault_summary_text(self):
         backup_count = sum(1 for i in range(1, 4) if os.path.exists(f"{self.vault_filepath}.bak{i}"))
@@ -1361,7 +1534,7 @@ class Dashboard(ft.Container):
                 lines.append(f"{name}: INVALID")
 
         dialog = ft.AlertDialog(
-            modal=True,
+            modal=False,
             title=ft.Text("Backup Diagnostics"),
             content=ft.Text("\n".join(lines) or "No backup slots found.", selectable=True),
             actions=[ft.TextButton("Close", on_click=lambda e: self.close_dialog(dialog))],
@@ -1660,7 +1833,7 @@ class Dashboard(ft.Container):
             action_buttons.append(primary_btn)
 
         dialog = ft.AlertDialog(
-            modal=True,
+            modal=False,
             title=ft.Text("Update Check"),
             content=ft.Container(
                 width=420,
@@ -1959,22 +2132,94 @@ class Dashboard(ft.Container):
             self.close_dialog(dialog)
             if entry in self.vault.entries:
                 self.vault.entries.remove(entry)
+                entry.deleted_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                self.vault.trash.insert(0, entry)
             self.capture_entry_snapshot(None)
             self.is_dirty = False
             self.on_save(self.vault)
             self.refresh()
-            self.show_snack(f"Deleted '{title}'.", bgcolor=SUCCESS)
+            self.show_snack(f"Moved '{title}' to Trash.", bgcolor=SUCCESS)
 
         dialog = build_confirm_dialog(
-            title="Delete platform?",
-            message=f"This permanently removes '{title}' and its accounts from your encrypted vault.",
-            confirm_label="Delete platform",
+            title="Move to Trash?",
+            message=f"'{title}' will be moved to Trash. You can restore it anytime from Settings.",
+            confirm_label="Move to Trash",
             on_confirm=confirm_delete,
             on_cancel=cancel_delete,
             tokens=self.tokens,
             destructive=True,
         )
         self.show_dialog(dialog)
+
+    def restore_from_trash(self, entry: Entry):
+        self.record_activity()
+        if entry in self.vault.trash:
+            self.vault.trash.remove(entry)
+        entry.deleted_at = ""
+        entry.updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        self.vault.entries.append(entry)
+        self.on_save(self.vault)
+        self.refresh()
+        self.show_snack(f"Restored '{entry.title or 'Untitled'}'.", bgcolor=SUCCESS)
+
+    def delete_permanently(self, entry: Entry):
+        self.record_activity()
+        title = entry.title or "Untitled"
+
+        def confirm_perm(_e=None):
+            self.close_dialog(dialog)
+            if entry in self.vault.trash:
+                self.vault.trash.remove(entry)
+                self.on_save(self.vault)
+            self.refresh()
+            self.show_snack(f"Permanently deleted '{title}'.", bgcolor=SUCCESS)
+
+        dialog = build_confirm_dialog(
+            title="Delete permanently?",
+            message=f"'{title}' cannot be recovered after permanent deletion.",
+            confirm_label="Delete forever",
+            on_confirm=confirm_perm,
+            on_cancel=lambda _e=None: self.close_dialog(dialog),
+            tokens=self.tokens,
+            destructive=True,
+        )
+        self.show_dialog(dialog)
+
+    def empty_trash(self):
+        self.record_activity()
+        if not self.vault.trash:
+            return
+        count = len(self.vault.trash)
+
+        def confirm_empty(_e=None):
+            self.close_dialog(dialog)
+            self.vault.trash.clear()
+            self.on_save(self.vault)
+            self.refresh()
+            self.show_snack(f"Emptied {count} item(s) from Trash.", bgcolor=SUCCESS)
+
+        dialog = build_confirm_dialog(
+            title="Empty Trash?",
+            message=f"This permanently removes {count} item(s) from Trash.",
+            confirm_label="Empty Trash",
+            on_confirm=confirm_empty,
+            on_cancel=lambda _e=None: self.close_dialog(dialog),
+            tokens=self.tokens,
+            destructive=True,
+        )
+        self.show_dialog(dialog)
+
+    def open_trash_popup(self):
+        self.record_activity()
+        open_trash_dialog(
+            tokens=self.tokens,
+            entries=list(self.vault.trash),
+            show_dialog=self.show_dialog,
+            close_dialog=self.close_dialog,
+            on_restore=self.restore_from_trash,
+            on_delete_forever=self.delete_permanently,
+            on_empty_trash=self.empty_trash,
+        )
 
     def add_account(self, entry):
         self.record_activity()
@@ -2082,7 +2327,7 @@ class Dashboard(ft.Container):
                 if self.clipboard_clear_timer is timer:
                     self.clipboard_clear_timer = None
 
-        timer = threading.Timer(15.0, clear_clipboard)
+        timer = threading.Timer(float(self.clipboard_clear_seconds), clear_clipboard)
         timer.daemon = True
         self.clipboard_clear_timer = timer
         timer.start()
@@ -2094,19 +2339,43 @@ class Dashboard(ft.Container):
             self.show_snack("Clipboard is unavailable on this device.", bgcolor=ERROR)
             return
 
-        message = "Copied to clipboard! (Auto-clears in 15s)"
+        message = f"Copied to clipboard! (Auto-clears in {self.clipboard_clear_seconds}s)"
         self.show_snack(message)
         self.schedule_clipboard_clear()
 
-    def toggle_theme(self, e):
-        self.ui_theme = "light" if self.ui_theme == "dark" else "dark"
-        self.tokens = get_tokens(self.ui_theme)
-        apply_palette(self.ui_theme)
-        if self.on_theme_change:
-            self.on_theme_change(self.ui_theme)
-        self.bgcolor = BG
+    def _apply_active_theme(self):
         page = self.get_page()
+        brightness = getattr(page, "platform_brightness", None) if page else None
+        self.ui_theme = resolve_effective_mode(self.ui_theme_mode, brightness)
+        self.tokens = get_tokens(self.ui_theme, self.ui_accent)
+        apply_palette(self.ui_theme, self.ui_accent)
+        self.bgcolor = BG
         if page:
             page.bgcolor = BG
-            page.theme_mode = ft.ThemeMode.LIGHT if self.ui_theme == "light" else ft.ThemeMode.DARK
+            page.theme = build_flet_theme(get_tokens("light", self.ui_accent))
+            page.dark_theme = build_flet_theme(get_tokens("dark", self.ui_accent))
+            if self.ui_theme_mode == "system":
+                page.theme_mode = ft.ThemeMode.SYSTEM
+            else:
+                page.theme_mode = ft.ThemeMode.DARK if self.ui_theme == "dark" else ft.ThemeMode.LIGHT
         self.refresh()
+
+    def set_theme_mode(self, mode: str):
+        self.record_activity()
+        self.ui_theme_mode = normalize_theme_mode(mode)
+        if self.on_preferences_change:
+            self.on_preferences_change(theme_mode=self.ui_theme_mode)
+        elif self.on_theme_change:
+            self.on_theme_change(self.ui_theme_mode)
+        self._apply_active_theme()
+
+    def set_accent(self, accent: str):
+        self.record_activity()
+        self.ui_accent = normalize_accent(accent)
+        if self.on_preferences_change:
+            self.on_preferences_change(accent=self.ui_accent)
+        self._apply_active_theme()
+
+    def toggle_theme(self, e):
+        next_mode = "light" if self.ui_theme == "dark" else "dark"
+        self.set_theme_mode(next_mode)
