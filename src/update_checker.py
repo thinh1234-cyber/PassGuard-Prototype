@@ -179,6 +179,19 @@ def parse_github_release(data: Mapping[str, Any]) -> ReleaseInfo:
     )
 
 
+def fetch_text(url: str, timeout: float = 10.0) -> str:
+    """Fetch plain text from a URL. Kept separate so update checks stay opt-in."""
+    request = Request(
+        url,
+        headers={
+            "User-Agent": f"{APP_NAME}/{APP_VERSION}",
+        },
+    )
+    with urlopen(request, timeout=timeout) as response:
+        charset = response.headers.get_content_charset("utf-8")
+        return response.read().decode(charset)
+
+
 def fetch_json(url: str, timeout: float = 5.0) -> Any:
     """Fetch JSON from a URL. Kept separate so update checks stay opt-in."""
     request = Request(
@@ -237,6 +250,35 @@ def check_for_update_from_github_api(
         latest_release=latest_release,
         update_available=is_newer_version(latest_release.version.normalized, current_version),
     )
+
+
+def check_for_update_auto(
+    current_version: str = APP_VERSION,
+    fetcher: Callable[[str], Any] = fetch_json,
+    runner: Callable[..., Any] = subprocess.run,
+    owner: str = GITHUB_OWNER,
+    repo: str = GITHUB_REPO,
+    remote_url: str = GIT_REMOTE_URL,
+) -> UpdateCheckResult:
+    """Check GitHub Releases API first, falling back to git ls-remote if unavailable."""
+    try:
+        return check_for_update_from_github_api(
+            current_version=current_version,
+            fetcher=fetcher,
+            owner=owner,
+            repo=repo,
+        )
+    except Exception as api_error:
+        try:
+            return check_for_update(
+                current_version=current_version,
+                runner=runner,
+                remote_url=remote_url,
+                owner=owner,
+                repo=repo,
+            )
+        except Exception:
+            raise api_error
 
 
 def check_for_update(

@@ -72,6 +72,7 @@ if ($Target -eq "Apk") {
         "--description", "Offline encrypted password vault",
         "--build-version", $appVersion,
         "--build-number", $buildNumber,
+        "--android-permissions", "android.permission.REQUEST_INSTALL_PACKAGES=true",
         "--yes",
         "--no-rich-output"
     )

@@ -6,6 +6,7 @@ import pytest
 
 from src.update_checker import (
     check_for_update,
+    check_for_update_auto,
     check_for_update_from_github_api,
     compare_versions,
     git_remote_url,
@@ -30,7 +31,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_app_version_metadata_is_defined():
-    assert APP_VERSION == "3.0.0"
+    assert APP_VERSION == "3.0.1"
     assert APP_METADATA["name"] == "PassGuard Prototype"
     assert APP_METADATA["repository"] == "thinh1234-cyber/PassGuard-Prototype"
     assert APP_METADATA["git_remote_url"] == "https://github.com/thinh1234-cyber/PassGuard-Prototype.git"
@@ -89,9 +90,21 @@ def test_compare_versions(left, right, expected):
     assert compare_versions(left, right) == expected
 
 
+def test_github_actions_release_workflow_builds_and_publishes_release():
+    workflow = (PROJECT_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+
+    assert 'tags:' in workflow
+    assert '"v*"' in workflow
+    assert "build-windows:" in workflow
+    assert "build-android:" in workflow
+    assert "REQUEST_INSTALL_PACKAGES=true" in workflow
+    assert "SHA256SUMS.txt" in workflow
+    assert "gh release create" in workflow
+
+
 def test_is_newer_version_uses_current_version_default():
-    assert is_newer_version("3.0.1") is True
-    assert is_newer_version("3.0.0") is False
+    assert is_newer_version("3.0.2") is True
+    assert is_newer_version("3.0.1") is False
 
 
 def test_github_release_urls_use_project_repository():
@@ -126,6 +139,37 @@ def test_parse_github_release_metadata_and_asset_digest():
     assert release.version.normalized == "3.0.1"
     assert release.assets[0].sha256 == digest
     assert release.assets[0].size == 123
+
+
+def test_check_for_update_auto_prefers_github_api():
+    def fake_fetcher(url):
+        return {"tag_name": "v3.1.0", "html_url": "https://github.com/thinh1234-cyber/PassGuard-Prototype/releases/tag/v3.1.0"}
+
+    def failing_runner(*args, **kwargs):
+        raise AssertionError("git fallback should not run when GitHub API succeeds")
+
+    result = check_for_update_auto(current_version="3.0.1", fetcher=fake_fetcher, runner=failing_runner)
+
+    assert result.source == "github-api"
+    assert result.update_available is True
+    assert result.latest_release.version.normalized == "3.1.0"
+
+
+def test_check_for_update_auto_falls_back_to_git_when_api_fails():
+    class Result:
+        stdout = "abc123\trefs/tags/v3.0.5\n"
+
+    def failing_fetcher(url):
+        raise RuntimeError("rate limited")
+
+    def fake_runner(args, **kwargs):
+        return Result()
+
+    result = check_for_update_auto(current_version="3.0.1", fetcher=failing_fetcher, runner=fake_runner)
+
+    assert result.source == "git-tags"
+    assert result.update_available is True
+    assert result.latest_release.version.normalized == "3.0.5"
 
 
 def test_check_for_update_from_github_api_uses_injected_fetcher_without_network():

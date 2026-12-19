@@ -2,14 +2,24 @@ import asyncio
 import hashlib
 import inspect
 import os
+from pathlib import Path
 import shutil
+import sys
+import tempfile
 import threading
 
 import flet as ft
 
 from src.models import Account, Entry, Vault
 from src.passwords import generate_password
-from src.update_checker import check_for_update, github_releases_url
+from src.update_checker import check_for_update_auto, github_releases_url
+from src.updater import (
+    UpdateCancelledError,
+    download_and_verify_asset,
+    is_frozen_windows_exe,
+    launch_windows_self_update,
+    select_release_asset,
+)
 from src.version import APP_VERSION
 
 
@@ -1092,11 +1102,25 @@ class Dashboard(ft.Container):
         )
         self.show_dialog(dialog)
 
+    async def _resolve_android_update_dir(self) -> Path:
+        storage_paths_cls = getattr(ft, "StoragePaths", None)
+        if storage_paths_cls is not None:
+            try:
+                temp_dir = await self.maybe_await(storage_paths_cls().get_temporary_directory())
+                if temp_dir:
+                    return Path(temp_dir) / "updates"
+            except Exception:
+                pass
+        app_data_dir = os.environ.get("FLET_APP_STORAGE_DATA")
+        if app_data_dir:
+            return Path(app_data_dir) / "updates"
+        return Path(tempfile.gettempdir()) / "passguard_updates"
+
     async def check_updates(self, e=None):
         self.record_activity()
         self.set_busy("Checking for updates...")
         try:
-            result = await asyncio.to_thread(check_for_update)
+            result = await asyncio.to_thread(check_for_update_auto)
         except Exception as ex:
             self.show_snack(f"Update check failed: {ex}", bgcolor=ERROR)
             return
@@ -1104,6 +1128,15 @@ class Dashboard(ft.Container):
             self.set_busy(None)
 
         release = result.latest_release
+        is_android = self.is_android()
+        platform_name = "android" if is_android else ("windows" if sys.platform == "win32" else sys.platform)
+        asset = (
+            select_release_asset(release, platform_name)
+            if result.update_available and result.source == "github-api"
+            else None
+        )
+        frozen_windows = is_frozen_windows_exe()
+
         if result.source == "git-head":
             if result.update_available:
                 message = (
@@ -1118,9 +1151,48 @@ class Dashboard(ft.Container):
                     f"Remote HEAD: {result.remote_commit[:12] if result.remote_commit else 'unknown'}"
                 )
         elif result.update_available:
-            message = f"Update available: {release.version.normalized}\n{release.html_url}"
+            lines = [
+                f"Update available: v{APP_VERSION} → v{release.version.normalized}",
+            ]
+            if asset is not None:
+                size_text = f" ({asset.size / (1024 * 1024):.1f} MB)" if asset.size else ""
+                lines.append(f"Package: {asset.name}{size_text}")
+                if platform_name == "windows" and not frozen_windows:
+                    lines.append("Running from source; self-restart is available in PassGuardPrototype.exe.")
+            else:
+                lines.append("No direct installer asset was found for this platform.")
+            message = "\n".join(lines)
         else:
             message = f"PassGuard Prototype is up to date.\nCurrent: {APP_VERSION}\nLatest: {release.version.normalized}"
+
+        progress_bar = ft.ProgressBar(value=0, visible=False)
+        status_text = ft.Text("", size=12, color=MUTED, visible=False)
+        cancel_event = threading.Event()
+        is_updating = [False]
+        dialog_holder = [None]
+        action_buttons = []
+
+        def format_bytes(count: int) -> str:
+            return f"{count / (1024 * 1024):.1f} MB"
+
+        def update_ui(progress_value=None, status=None, show_progress=True):
+            progress_bar.visible = show_progress
+            if progress_value is not None:
+                progress_bar.value = progress_value
+            if status is not None:
+                status_text.value = status
+                status_text.visible = True
+            page = self.get_page()
+            if page is not None:
+                page.update()
+
+        def close_or_cancel(e=None):
+            if is_updating[0]:
+                cancel_event.set()
+                update_ui(status="Cancelling download...")
+                return
+            if dialog_holder[0] is not None:
+                self.close_dialog(dialog_holder[0])
 
         async def open_releases(e=None):
             page = self.get_page()
@@ -1133,18 +1205,180 @@ class Dashboard(ft.Container):
                     await self.maybe_await(page.launch_url(url))
             except Exception as ex:
                 self.show_snack(f"Could not open release page: {ex}", bgcolor=ERROR)
-            self.close_dialog(dialog)
+            if dialog_holder[0] is not None and not is_updating[0]:
+                self.close_dialog(dialog_holder[0])
+
+        async def run_download_and_apply():
+            if asset is None or is_updating[0]:
+                return
+            is_updating[0] = True
+            close_btn.text = "Cancel"
+            for btn in action_buttons:
+                btn.disabled = True
+            update_ui(progress_value=None, status="Preparing update...", show_progress=True)
+
+            loop = asyncio.get_running_loop()
+            last_report = [0.0]
+
+            def on_stage(stage_message: str):
+                loop.call_soon_threadsafe(update_ui, None, stage_message, True)
+
+            def on_progress(downloaded: int, total: int | None):
+                now = loop.time()
+                if total and downloaded < total and (now - last_report[0]) < 0.12:
+                    return
+                last_report[0] = now
+                if total and total > 0:
+                    ratio = min(1.0, downloaded / total)
+                    pct = int(ratio * 100)
+                    text = f"Downloading... {pct}% ({format_bytes(downloaded)} / {format_bytes(total)})"
+                    loop.call_soon_threadsafe(update_ui, ratio, text, True)
+                else:
+                    text = f"Downloading... {format_bytes(downloaded)}"
+                    loop.call_soon_threadsafe(update_ui, None, text, True)
+
+            try:
+                if frozen_windows:
+                    current_exe = Path(sys.executable)
+                    dest_dir = current_exe.parent
+                    dest_name = f"{current_exe.name}.new"
+                elif is_android:
+                    dest_dir = await self._resolve_android_update_dir()
+                    dest_name = asset.name
+                else:
+                    dest_dir = Path(tempfile.gettempdir()) / "passguard_updates"
+                    dest_name = asset.name
+
+                verified_path = await asyncio.to_thread(
+                    download_and_verify_asset,
+                    release,
+                    asset,
+                    dest_dir,
+                    dest_name,
+                    on_progress,
+                    on_stage,
+                    cancel_event,
+                )
+
+                if frozen_windows:
+                    update_ui(progress_value=1.0, status="Integrity verified. Restarting...", show_progress=True)
+                    self.clear_clipboard_now()
+                    launch_windows_self_update(verified_path)
+                    await asyncio.sleep(0.35)
+                    self.shutdown_now()
+                    return
+
+                if is_android:
+                    update_ui(
+                        progress_value=1.0,
+                        status="Verified! Opening Android installer handoff...",
+                        show_progress=True,
+                    )
+                    share_cls = getattr(ft, "Share", None)
+                    share_file_cls = getattr(ft, "ShareFile", None)
+                    if share_cls is not None and share_file_cls is not None:
+                        await self.maybe_await(
+                            share_cls().share_files(
+                                [
+                                    share_file_cls(
+                                        path=str(verified_path),
+                                        mime_type="application/vnd.android.package-archive",
+                                        name=asset.name,
+                                    )
+                                ],
+                                title=f"Install {asset.name}",
+                            )
+                        )
+                        update_ui(
+                            progress_value=1.0,
+                            status=f"Downloaded & verified: {asset.name}\nSelect Package Installer to update.",
+                            show_progress=True,
+                        )
+                    else:
+                        update_ui(
+                            progress_value=1.0,
+                            status=f"Downloaded & verified at:\n{verified_path}",
+                            show_progress=True,
+                        )
+                else:
+                    update_ui(
+                        progress_value=1.0,
+                        status=f"Downloaded & verified at:\n{verified_path}",
+                        show_progress=True,
+                    )
+            except UpdateCancelledError:
+                update_ui(progress_value=0, status="Update cancelled.", show_progress=False)
+            except Exception as ex:
+                update_ui(progress_value=0, status=f"Update failed: {ex}", show_progress=False)
+                self.show_snack(f"Update failed: {ex}", bgcolor=ERROR)
+            finally:
+                is_updating[0] = False
+                close_btn.text = "Close"
+                for btn in action_buttons:
+                    btn.disabled = False
+                page = self.get_page()
+                if page is not None:
+                    page.update()
+
+        def start_update(e=None):
+            if frozen_windows:
+                def proceed():
+                    page = self.get_page()
+                    if page is not None and hasattr(page, "run_task"):
+                        page.run_task(run_download_and_apply)
+                    else:
+                        asyncio.create_task(run_download_and_apply())
+
+                self.guard_dirty(proceed, title="Save Before Updating")
+                return
+
+            page = self.get_page()
+            if page is not None and hasattr(page, "run_task"):
+                page.run_task(run_download_and_apply)
+            else:
+                asyncio.create_task(run_download_and_apply())
+
+        close_btn = ft.TextButton("Close", on_click=close_or_cancel)
+        open_btn = flet_button(
+            "Open Release",
+            icon=icon_or("OPEN_IN_NEW", icon_or("LINK", ICONS.SETTINGS)),
+            on_click=open_releases,
+        )
+        dialog_actions = [close_btn, open_btn]
+        action_buttons.append(open_btn)
+
+        if asset is not None and (frozen_windows or is_android):
+            primary_label = "Update & Restart" if frozen_windows else "Download & Install"
+            primary_icon = icon_or("SYSTEM_UPDATE", icon_or("DOWNLOAD", ICONS.UPDATE))
+            primary_btn = flet_button(
+                primary_label,
+                icon=primary_icon,
+                on_click=start_update,
+                bgcolor=PRIMARY_CONTAINER,
+                color=ON_PRIMARY,
+            )
+            dialog_actions.append(primary_btn)
+            action_buttons.append(primary_btn)
 
         dialog = ft.AlertDialog(
             modal=True,
             title=ft.Text("Update Check"),
-            content=ft.Text(message, selectable=True),
-            actions=[
-                ft.TextButton("Close", on_click=lambda e: self.close_dialog(dialog)),
-                flet_button("Open Remote", icon=icon_or("OPEN_IN_NEW", icon_or("LINK", ICONS.SETTINGS)), on_click=open_releases),
-            ],
+            content=ft.Container(
+                width=420,
+                content=ft.Column(
+                    [
+                        ft.Text(message, selectable=True),
+                        progress_bar,
+                        status_text,
+                    ],
+                    tight=True,
+                    spacing=10,
+                ),
+            ),
+            actions=dialog_actions,
             actions_alignment=ft.MainAxisAlignment.END,
         )
+        dialog_holder[0] = dialog
         self.show_dialog(dialog)
 
     def styled_text_field(self, label, value, on_change, expand=False, multiline=False, min_lines=None, password=False, can_reveal_password=False):

@@ -4,7 +4,7 @@
 
 > Password manager offline-first cho vault cá nhân được mã hóa cục bộ.
 
-Phiên bản 3.0.0 | Python 3.12 | Flet UI | Local encrypted storage
+Phiên bản 3.0.1 | Python 3.12 | Flet UI | Local encrypted storage
 
 [Tính năng](#tính-năng) | [Cài đặt](#cài-đặt) | [Build Android](#build-android-apk) | [Build Windows](#build-windows-exe) | [Bảo mật](#bảo-mật) | [Kiến trúc](#kiến-trúc)
 
@@ -52,7 +52,7 @@ PassGuard Prototype là ứng dụng quản lý mật khẩu nhẹ, ưu tiên s�
 | Import vault | Validate vault import thành công rồi mới thay thế vault hiện tại. |
 | Change master password | Re-encrypt vault bằng master password mới. |
 | Backup diagnostics | Kiểm tra các backup slot còn đọc được hay không. |
-| Opt-in update check | Chỉ kiểm tra GitHub release/tag hoặc remote HEAD khi người dùng yêu cầu. |
+| Opt-in update check | Kiểm tra GitHub Releases API (fallback `git ls-remote`), tải có thanh tiến trình, verify SHA-256; tự thay thế & restart trên Windows `.exe` hoặc tải & bàn giao Package Installer trên Android `.apk`. |
 
 ---
 
@@ -134,6 +134,21 @@ Khi cần xem lỗi runtime trong console trong lúc phát triển:
 ```
 
 Thư mục `release/` chỉ chứa artefact build và đã được Git ignore.
+
+## Phát hành & Auto-Update (GitHub Releases)
+
+Khi push tag dạng `vX.Y.Z` (ví dụ `v3.0.1`), workflow `.github/workflows/release.yml` tự động:
+
+1. Chạy `pytest` trên cả Windows và Android runner.
+2. Build `PassGuardPrototype-windows-x64.exe` và `PassGuardPrototype-android-arm64-v8a.apk`.
+3. Tạo file `SHA256SUMS.txt` và publish GitHub Release đính kèm toàn bộ artifact.
+
+Để Android APK có thể cập nhật đè (in-place upgrade) mà không báo lỗi signature mismatch và không làm mất `vault.passguard`, hãy cấu hình các GitHub Actions Secrets (tùy chọn nhưng khuyến nghị):
+
+- `ANDROID_KEYSTORE_BASE64` (nội dung file `.jks` mã hóa Base64)
+- `ANDROID_KEYSTORE_PASSWORD`
+- `ANDROID_KEY_PASSWORD`
+- `ANDROID_KEY_ALIAS`
 
 ---
 

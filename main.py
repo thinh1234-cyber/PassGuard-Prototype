@@ -5,6 +5,7 @@ import flet as ft
 
 from src.storage import VaultStorage
 from src.ui.dashboard import Dashboard
+from src.updater import cleanup_old_executable
 
 COLORS = getattr(ft, "Colors", None) or getattr(ft, "colors")
 
@@ -40,6 +41,11 @@ def is_android_page(page: ft.Page) -> bool:
 
 
 def main(page: ft.Page):
+    try:
+        cleanup_old_executable()
+    except Exception:
+        pass
+
     page.title = "PassGuard Prototype"
     page.theme_mode = ft.ThemeMode.DARK
     page.padding = 0
