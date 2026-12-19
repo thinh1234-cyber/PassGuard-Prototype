@@ -97,9 +97,23 @@ def test_github_actions_release_workflow_builds_and_publishes_release():
     assert '"v*"' in workflow
     assert "build-windows:" in workflow
     assert "build-android:" in workflow
+    assert "pip install pyinstaller" in workflow
     assert "REQUEST_INSTALL_PACKAGES=true" in workflow
     assert "SHA256SUMS.txt" in workflow
     assert "gh release create" in workflow
+
+
+def test_android_installer_extension_and_jni_override_configured():
+    with (PROJECT_ROOT / "pyproject.toml").open("rb") as project_file:
+        project = tomllib.load(project_file)
+
+    assert project["tool"]["flet"]["android"]["dependencies"] == ["passguard-apk-installer"]
+    assert project["tool"]["flet"]["android"]["dev_packages"]["passguard-apk-installer"] == "extensions/passguard_apk_installer"
+    assert project["tool"]["flet"]["flutter"]["pubspec"]["dependency_overrides"]["shared_preferences_android"] == "2.4.28"
+
+    ext_root = PROJECT_ROOT / "extensions" / "passguard_apk_installer" / "src" / "flutter" / "passguard_apk_installer"
+    assert (ext_root / "pubspec.yaml").exists()
+    assert (ext_root / "android" / "src" / "main" / "kotlin" / "com" / "thinh1234" / "passguard_apk_installer" / "PassguardApkInstallerPlugin.kt").exists()
 
 
 def test_is_newer_version_uses_current_version_default():

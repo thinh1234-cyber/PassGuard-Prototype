@@ -1,0 +1,18 @@
+name: passguard_apk_installer
+description: Native Android direct APK installer extension for PassGuard Prototype.
+version: 0.1.0
+
+environment:
+  sdk: ">=3.3.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flet: ^1.0.0
+
+flutter:
+  plugin:
+    platforms:
+      android:
+        package: com.thinh1234.passguard_apk_installer
+        pluginClass: PassguardApkInstallerPlugin

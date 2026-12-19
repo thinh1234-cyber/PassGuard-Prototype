@@ -1116,6 +1116,34 @@ class Dashboard(ft.Container):
             return Path(app_data_dir) / "updates"
         return Path(tempfile.gettempdir()) / "passguard_updates"
 
+    async def _install_android_apk(self, apk_path: Path, asset_name: str) -> str:
+        try:
+            from passguard_apk_installer import ApkInstaller
+
+            status = await self.maybe_await(ApkInstaller().install_apk(str(apk_path)))
+            if status in {"launched", "needs_permission"}:
+                return status
+        except Exception:
+            pass
+
+        share_cls = getattr(ft, "Share", None)
+        share_file_cls = getattr(ft, "ShareFile", None)
+        if share_cls is not None and share_file_cls is not None:
+            await self.maybe_await(
+                share_cls().share_files(
+                    [
+                        share_file_cls(
+                            path=str(apk_path),
+                            mime_type="application/vnd.android.package-archive",
+                            name=asset_name,
+                        )
+                    ],
+                    title=f"Install {asset_name}",
+                )
+            )
+            return "shared"
+        return "saved"
+
     async def check_updates(self, e=None):
         self.record_activity()
         self.set_busy("Checking for updates...")
@@ -1271,27 +1299,26 @@ class Dashboard(ft.Container):
                 if is_android:
                     update_ui(
                         progress_value=1.0,
-                        status="Verified! Opening Android installer handoff...",
+                        status="Verified! Opening Android Package Installer...",
                         show_progress=True,
                     )
-                    share_cls = getattr(ft, "Share", None)
-                    share_file_cls = getattr(ft, "ShareFile", None)
-                    if share_cls is not None and share_file_cls is not None:
-                        await self.maybe_await(
-                            share_cls().share_files(
-                                [
-                                    share_file_cls(
-                                        path=str(verified_path),
-                                        mime_type="application/vnd.android.package-archive",
-                                        name=asset.name,
-                                    )
-                                ],
-                                title=f"Install {asset.name}",
-                            )
-                        )
+                    install_state = await self._install_android_apk(verified_path, asset.name)
+                    if install_state == "launched":
                         update_ui(
                             progress_value=1.0,
-                            status=f"Downloaded & verified: {asset.name}\nSelect Package Installer to update.",
+                            status="Android Package Installer opened. Tap Update to finish.",
+                            show_progress=True,
+                        )
+                    elif install_state == "needs_permission":
+                        update_ui(
+                            progress_value=1.0,
+                            status="Please enable 'Allow from this source' in Android Settings, then tap Download & Install again.",
+                            show_progress=True,
+                        )
+                    elif install_state == "shared":
+                        update_ui(
+                            progress_value=1.0,
+                            status=f"Downloaded & verified: {asset.name}\nChoose Package Installer to update.",
                             show_progress=True,
                         )
                     else:

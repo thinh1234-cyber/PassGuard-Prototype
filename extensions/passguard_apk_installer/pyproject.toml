@@ -1,0 +1,23 @@
+[project]
+name = "passguard-apk-installer"
+version = "0.1.0"
+description = "Native Android direct APK installer extension for PassGuard Prototype"
+requires-python = ">=3.12"
+dependencies = [
+    "flet>=1.0.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["passguard_apk_installer*", "flutter*"]
+
+[tool.setuptools.package-data]
+"flutter.passguard_apk_installer" = [
+    "pubspec.yaml",
+    "lib/**",
+    "android/**",
+]
+
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
