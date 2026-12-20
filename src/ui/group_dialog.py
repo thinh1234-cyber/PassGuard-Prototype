@@ -289,56 +289,50 @@ def open_manage_groups_dialog(
         else:
             for idx, group in enumerate(groups):
                 entry_count = count_entries_in(group.id)
-                rows.append(
-                    ft.Container(
-                        bgcolor=tokens.surface_raised,
-                        border=border_all(1, tokens.divider),
-                        border_radius=10,
-                        padding=padding_symmetric(horizontal=10, vertical=8),
-                        content=ft.Row(
-                            [
-                                group_glyph_badge(group.icon_key, group.color, size=30),
-                                ft.Column(
-                                    [
-                                        ft.Text(
-                                            group.name,
-                                            size=13,
-                                            weight=ft.FontWeight.W_600,
-                                            color=tokens.text,
-                                            no_wrap=True,
-                                            overflow=ft.TextOverflow.ELLIPSIS,
-                                        ),
-                                        ft.Text(
-                                            f"{entry_count} item(s)",
-                                            size=11,
-                                            color=tokens.muted,
-                                        ),
-                                    ],
-                                    spacing=1,
-                                    tight=True,
-                                    expand=True,
-                                ),
-                                ft.IconButton(
-                                    icon=icon_or("ARROW_UPWARD_ROUNDED", ICONS.ARROW_UPWARD),
-                                    icon_size=16,
-                                    icon_color=tokens.muted if idx == 0 else tokens.text,
-                                    disabled=(idx == 0),
-                                    tooltip="Move up",
-                                    on_click=lambda _e, gid=group.id: (on_move_group(gid, -1), rebuild()),
-                                ),
-                                ft.IconButton(
-                                    icon=icon_or("ARROW_DOWNWARD_ROUNDED", ICONS.ARROW_DOWNWARD),
-                                    icon_size=16,
-                                    icon_color=tokens.muted if idx == len(groups) - 1 else tokens.text,
-                                    disabled=(idx == len(groups) - 1),
-                                    tooltip="Move down",
-                                    on_click=lambda _e, gid=group.id: (on_move_group(gid, 1), rebuild()),
-                                ),
-                                ft.IconButton(
-                                    icon=icon_or("EDIT_ROUNDED", ICONS.EDIT),
-                                    icon_size=16,
-                                    icon_color=tokens.text,
-                                    tooltip="Edit group",
+                count_label = f"{entry_count} item" if entry_count == 1 else f"{entry_count} items"
+                is_first = idx == 0
+                is_last = idx == len(groups) - 1
+
+                def _compact_icon_btn(icon_name, tooltip_text, color, on_click, *, disabled=False):
+                    return ft.Container(
+                        width=30,
+                        height=30,
+                        border_radius=8,
+                        alignment=alignment_center(),
+                        ink=not disabled,
+                        tooltip=tooltip_text,
+                        on_click=None if disabled else on_click,
+                        content=ft.Icon(
+                            icon_name,
+                            size=16,
+                            color=tokens.divider if disabled else color,
+                        ),
+                    )
+
+                move_up_btn = _compact_icon_btn(
+                    icon_or("ARROW_UPWARD_ROUNDED", ICONS.ARROW_UPWARD),
+                    "Move up",
+                    tokens.text,
+                    lambda _e, gid=group.id: (on_move_group(gid, -1), rebuild()),
+                    disabled=is_first,
+                )
+                move_down_btn = _compact_icon_btn(
+                    icon_or("ARROW_DOWNWARD_ROUNDED", ICONS.ARROW_DOWNWARD),
+                    "Move down",
+                    tokens.text,
+                    lambda _e, gid=group.id: (on_move_group(gid, 1), rebuild()),
+                    disabled=is_last,
+                )
+
+                if is_compact:
+                    action_controls: list[ft.Control] = [
+                        move_up_btn,
+                        move_down_btn,
+                        ft.PopupMenuButton(
+                            tooltip="Group actions",
+                            items=[
+                                ft.PopupMenuItem(
+                                    content="Edit group",
                                     on_click=lambda _e, g=group: open_group_editor_dialog(
                                         page,
                                         tokens=tokens,
@@ -349,15 +343,85 @@ def open_manage_groups_dialog(
                                         ),
                                     ),
                                 ),
-                                ft.IconButton(
-                                    icon=icon_or("DELETE_OUTLINE_ROUNDED", ICONS.DELETE),
-                                    icon_size=16,
-                                    icon_color=tokens.danger,
-                                    tooltip="Delete group (keeps entries)",
+                                ft.PopupMenuItem(
+                                    content="Delete group",
                                     on_click=lambda _e, gid=group.id: (on_delete_group(gid), rebuild()),
                                 ),
                             ],
-                            spacing=4,
+                            content=ft.Container(
+                                width=30,
+                                height=30,
+                                border_radius=8,
+                                alignment=alignment_center(),
+                                content=ft.Icon(
+                                    icon_or("MORE_VERT_ROUNDED", ICONS.SETTINGS),
+                                    size=16,
+                                    color=tokens.muted,
+                                ),
+                            ),
+                        ),
+                    ]
+                else:
+                    action_controls = [
+                        move_up_btn,
+                        move_down_btn,
+                        _compact_icon_btn(
+                            icon_or("EDIT_ROUNDED", ICONS.EDIT),
+                            "Edit group",
+                            tokens.text,
+                            lambda _e, g=group: open_group_editor_dialog(
+                                page,
+                                tokens=tokens,
+                                group=g,
+                                on_save=lambda name, icon_key, color, gid=g.id: (
+                                    on_update_group(gid, name, icon_key, color),
+                                    rebuild(),
+                                ),
+                            ),
+                        ),
+                        _compact_icon_btn(
+                            icon_or("DELETE_OUTLINE_ROUNDED", ICONS.DELETE),
+                            "Delete group (keeps entries)",
+                            tokens.danger,
+                            lambda _e, gid=group.id: (on_delete_group(gid), rebuild()),
+                        ),
+                    ]
+
+                rows.append(
+                    ft.Container(
+                        bgcolor=tokens.surface_raised,
+                        border=border_all(1, tokens.divider),
+                        border_radius=10,
+                        padding=padding_symmetric(horizontal=10, vertical=10),
+                        content=ft.Row(
+                            [
+                                group_glyph_badge(group.icon_key, group.color, size=32),
+                                ft.Column(
+                                    [
+                                        ft.Text(
+                                            group.name,
+                                            size=14,
+                                            weight=ft.FontWeight.W_600,
+                                            color=tokens.text,
+                                            max_lines=1,
+                                            no_wrap=True,
+                                            overflow=ft.TextOverflow.ELLIPSIS,
+                                        ),
+                                        ft.Text(
+                                            count_label,
+                                            size=12,
+                                            color=tokens.muted,
+                                            max_lines=1,
+                                            no_wrap=True,
+                                        ),
+                                    ],
+                                    spacing=1,
+                                    tight=True,
+                                    expand=True,
+                                ),
+                                ft.Row(action_controls, spacing=2, tight=True),
+                            ],
+                            spacing=10,
                             vertical_alignment=ft.CrossAxisAlignment.CENTER,
                         ),
                     )

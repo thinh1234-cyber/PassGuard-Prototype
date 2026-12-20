@@ -25,6 +25,7 @@ from src.ui.entry_view import (
 )
 from src.ui.generator_dialog import build_generator_content, open_generator_dialog
 from src.ui.group_dialog import open_group_editor_dialog, open_manage_groups_dialog
+from src.ui.lan_transfer_dialog import open_lan_transfer_dialog
 from src.ui.settings_view import (
     build_settings_view as render_settings_view,
     open_change_password_dialog,
@@ -214,6 +215,10 @@ class Dashboard(ft.Container):
         self.clipboard_clear_seconds = int(initial_clipboard_clear_seconds or 15)
         self._layout_initialized = False
         self._entry_list_view = None
+        self._entry_list_column = None
+        self._group_chip_row = None
+        self._list_scroll_offset = 0.0
+        self._group_chip_scroll_offset = 0.0
         self._search_input = None
         self._dirty_badge_control = None
 
@@ -429,6 +434,45 @@ class Dashboard(ft.Container):
         self.content = self.with_busy_overlay(shell)
         self._layout_initialized = True
         self.update()
+        self._schedule_restore_scroll(page)
+
+    def _on_list_scroll(self, e):
+        pixels = getattr(e, "pixels", None)
+        if isinstance(pixels, (int, float)) and pixels >= 0:
+            self._list_scroll_offset = float(pixels)
+
+    def _on_group_chip_scroll(self, e):
+        pixels = getattr(e, "pixels", None)
+        if isinstance(pixels, (int, float)) and pixels >= 0:
+            self._group_chip_scroll_offset = float(pixels)
+
+    def _schedule_restore_scroll(self, page):
+        list_offset = self._list_scroll_offset
+        group_offset = self._group_chip_scroll_offset
+        if list_offset <= 0 and group_offset <= 0:
+            return
+        if not hasattr(page, "run_task"):
+            return
+        list_col = self._entry_list_column
+        group_row = self._group_chip_row
+
+        async def _restore():
+            await asyncio.sleep(0.05)
+            if list_offset > 0 and list_col is not None and getattr(list_col, "page", None) is not None:
+                try:
+                    await list_col.scroll_to(offset=list_offset, duration=0)
+                except Exception:
+                    pass
+            if group_offset > 0 and group_row is not None and getattr(group_row, "page", None) is not None:
+                try:
+                    await group_row.scroll_to(offset=group_offset, duration=0)
+                except Exception:
+                    pass
+
+        try:
+            page.run_task(_restore)
+        except Exception:
+            pass
 
     def refresh(self):
         if self.get_page():
@@ -1261,49 +1305,7 @@ class Dashboard(ft.Container):
             chip("reused", "Reused"),
         ]
 
-        if self.is_mobile:
-            filter_controls.append(ft.Container(width=1, height=18, bgcolor=BORDER))
-            for group in self.vault.groups:
-                g_active = self.selected_group_id == group.id
-                filter_controls.append(
-                    ft.Container(
-                        padding=padding_symmetric(horizontal=9, vertical=4),
-                        border_radius=999,
-                        bgcolor=ACCENT_SOFT if g_active else SURFACE_LOW,
-                        border=border_all(1, PRIMARY if g_active else "transparent"),
-                        ink=True,
-                        on_click=lambda _e, gid=group.id: self.set_group_filter("" if g_active else gid),
-                        content=ft.Row(
-                            [
-                                group_glyph_badge(group.icon_key, group.color, size=16),
-                                ft.Text(
-                                    group.name,
-                                    size=12,
-                                    weight=ft.FontWeight.W_600 if g_active else ft.FontWeight.W_500,
-                                    color=PRIMARY if g_active else MUTED,
-                                ),
-                            ],
-                            spacing=5,
-                            tight=True,
-                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                        ),
-                    )
-                )
-            filter_controls.append(
-                ft.Container(
-                    width=28,
-                    height=28,
-                    border_radius=999,
-                    bgcolor=SURFACE_LOW,
-                    alignment=alignment_center(),
-                    ink=True,
-                    tooltip="New or manage groups",
-                    on_click=self.open_manage_groups_dialog if self.vault.groups else self.open_new_group_dialog,
-                    content=ft.Icon(icon_or("ADD_ROUNDED", ICONS.ADD), size=16, color=MUTED),
-                )
-            )
-
-        return ft.Row(
+        primary_row = ft.Row(
             [
                 ft.Row(
                     filter_controls,
@@ -1316,6 +1318,80 @@ class Dashboard(ft.Container):
             ],
             spacing=6,
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        )
+
+        if not self.is_mobile:
+            self._group_chip_row = None
+            return primary_row
+
+        group_controls: list[ft.Control] = []
+        for group in self.vault.groups:
+            g_active = self.selected_group_id == group.id
+            group_controls.append(
+                ft.Container(
+                    padding=padding_symmetric(horizontal=10, vertical=5),
+                    border_radius=999,
+                    bgcolor=ACCENT_SOFT if g_active else SURFACE_LOW,
+                    border=border_all(1, PRIMARY if g_active else BORDER),
+                    ink=True,
+                    animate=smooth_anim(140),
+                    on_click=lambda _e, gid=group.id, active=g_active: self.set_group_filter("" if active else gid),
+                    content=ft.Row(
+                        [
+                            group_glyph_badge(group.icon_key, group.color, size=16),
+                            ft.Text(
+                                group.name,
+                                size=12,
+                                weight=ft.FontWeight.W_600 if g_active else ft.FontWeight.W_500,
+                                color=PRIMARY if g_active else TEXT,
+                                no_wrap=True,
+                            ),
+                        ],
+                        spacing=5,
+                        tight=True,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                )
+            )
+        group_controls.append(
+            ft.Container(
+                padding=padding_symmetric(horizontal=10, vertical=5),
+                border_radius=999,
+                bgcolor=SURFACE_LOW,
+                border=border_all(1, BORDER),
+                ink=True,
+                tooltip="New or manage groups",
+                on_click=self.open_manage_groups_dialog if self.vault.groups else self.open_new_group_dialog,
+                content=ft.Row(
+                    [
+                        ft.Icon(icon_or("ADD_ROUNDED", ICONS.ADD), size=14, color=MUTED),
+                        ft.Text(
+                            "Manage" if self.vault.groups else "Group",
+                            size=12,
+                            weight=ft.FontWeight.W_500,
+                            color=MUTED,
+                            no_wrap=True,
+                        ),
+                    ],
+                    spacing=3,
+                    tight=True,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                ),
+            )
+        )
+
+        self._group_chip_row = ft.Row(
+            group_controls,
+            spacing=6,
+            tight=True,
+            scroll=ft.ScrollMode.HIDDEN,
+            scroll_interval=60,
+            on_scroll=self._on_group_chip_scroll,
+        )
+        return ft.Column(
+            [primary_row, self._group_chip_row],
+            spacing=8,
+            tight=True,
         )
 
     def build_entry_tile(self, entry):
@@ -1335,14 +1411,16 @@ class Dashboard(ft.Container):
             title_row_controls.append(
                 ft.Icon(icon_or("PUSH_PIN_ROUNDED", ICONS.PUSH_PIN), size=13, color=PRIMARY)
             )
-        subtitle_text = entry.url or f"{len(entry.accounts)} account(s)"
+        acct_count = len(entry.accounts)
+        acct_label = f"{acct_count} account" if acct_count == 1 else f"{acct_count} accounts"
+        subtitle_text = entry.url or acct_label
         subtitle_controls: list[ft.Control] = []
         if entry_group is not None:
             subtitle_controls.append(
                 ft.Container(width=6, height=6, border_radius=999, bgcolor=entry_group.color)
             )
             if not entry.url:
-                subtitle_text = f"{entry_group.name} · {len(entry.accounts)} account(s)"
+                subtitle_text = f"{entry_group.name} · {acct_label}"
         subtitle_controls.append(
             ft.Text(
                 subtitle_text,
@@ -1506,14 +1584,17 @@ class Dashboard(ft.Container):
 
     def build_list_panel(self, mobile=False):
         list_controls = self._entry_list_controls()
+        self._entry_list_column = ft.Column(
+            list_controls,
+            spacing=8,
+            scroll=ft.ScrollMode.HIDDEN,
+            scroll_interval=60,
+            on_scroll=self._on_list_scroll,
+        )
         self._entry_list_view = ft.Container(
             expand=True,
-            padding=padding_only(top=4, bottom=72 if mobile else 8),
-            content=ft.Column(
-                list_controls,
-                spacing=8,
-                scroll=ft.ScrollMode.HIDDEN,
-            ),
+            padding=padding_only(top=4, bottom=88 if mobile else 8),
+            content=self._entry_list_column,
         )
 
         header_controls = []
@@ -2024,6 +2105,7 @@ class Dashboard(ft.Container):
             on_set_sort_mode=self.set_sort_mode,
             on_open_filter=self.show_vault_health_popup,
             on_open_trash=self.open_trash_popup,
+            on_open_lan_transfer=self.open_lan_transfer,
             on_open_change_password=handle_open_change_password,
             on_open_pin_setup=handle_open_pin_setup if self.on_save_pin is not None else None,
             on_remove_pin=handle_remove_pin if self.on_remove_pin is not None else None,
@@ -2551,6 +2633,26 @@ class Dashboard(ft.Container):
                 self.show_snack("Selected vault has no readable path/data in this mode.", bgcolor=ERROR)
                 return
             self.open_import_password_dialog()
+
+    def open_lan_transfer(self, e=None):
+        self.record_activity()
+        if not self.page:
+            return
+
+        def handle_received_payload(payload: bytes) -> None:
+            self.pending_import_path = None
+            self.pending_import_payload = payload
+            self.open_import_password_dialog()
+
+        open_lan_transfer_dialog(
+            self.page,
+            vault_filepath=self.vault_filepath,
+            tokens=self.tokens,
+            on_payload_received=handle_received_payload,
+            show_dialog=self.show_dialog,
+            close_dialog=self.close_dialog,
+            on_notify=lambda msg, ok: self.show_snack(msg, bgcolor=SUCCESS if ok else ERROR),
+        )
 
     def open_import_password_dialog(self):
         password_field = ft.TextField(label="Import Vault Password", password=True, can_reveal_password=True, width=320, bgcolor=SURFACE_LOW, border_color=OUTLINE, focused_border_color=PRIMARY, color=TEXT)

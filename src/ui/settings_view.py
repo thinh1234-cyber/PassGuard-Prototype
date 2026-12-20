@@ -812,6 +812,7 @@ def build_settings_view(
     on_set_sort_mode: Callable[[str], None],
     on_open_filter: Callable[[str], None],
     on_open_trash: Callable[[], None] | None = None,
+    on_open_lan_transfer: Callable[[], None] | None = None,
     on_open_change_password: Callable,
     on_open_pin_setup: Callable | None = None,
     on_remove_pin: Callable | None = None,
@@ -1019,6 +1020,20 @@ def build_settings_view(
                     spacing=8,
                     tight=True,
                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                ),
+                tokens,
+                is_mobile,
+            )
+        )
+    if on_open_lan_transfer is not None:
+        vault_rows.append(
+            _row_item(
+                "Wi-Fi transfer (LAN)",
+                ft.OutlinedButton(
+                    content="Transfer",
+                    icon=icon_or("WIFI_ROUNDED", ICONS.UPLOAD),
+                    on_click=lambda _e: on_open_lan_transfer(),
+                    style=outlined_button_style(tokens, accent=True),
                 ),
                 tokens,
                 is_mobile,
