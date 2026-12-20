@@ -11,11 +11,12 @@ import threading
 
 import flet as ft
 
-from src.models import Account, Entry, Vault
+from src.models import Account, Entry, Vault, VaultGroup
 from src.passwords import generate_password
-from src.ui.components import avatar_badge, build_confirm_dialog
+from src.ui.components import avatar_badge, build_confirm_dialog, group_glyph_badge
 from src.ui.entry_view import (
     SORT_OPTIONS,
+    UNGROUPED_FILTER,
     build_entry_detail_view,
     count_vault_health,
     filter_and_sort_entries,
@@ -23,6 +24,7 @@ from src.ui.entry_view import (
     sort_label,
 )
 from src.ui.generator_dialog import build_generator_content, open_generator_dialog
+from src.ui.group_dialog import open_group_editor_dialog, open_manage_groups_dialog
 from src.ui.settings_view import (
     build_settings_view as render_settings_view,
     open_change_password_dialog,
@@ -192,6 +194,8 @@ class Dashboard(ft.Container):
         self.show_generator = False
         self.edit_mode = False
         self.filter_mode = "all"
+        self.selected_group_id = ""
+        self.group_sections = False
         self.sort_mode = initial_sort_mode or "title_asc"
         self.search_query = ""
         self.pending_import_path = None
@@ -459,6 +463,8 @@ class Dashboard(ft.Container):
             self.selected_entry.title = restored.title
             self.selected_entry.url = restored.url
             self.selected_entry.notes = restored.notes
+            self.selected_entry.group_id = restored.group_id
+            self.selected_entry.pinned = restored.pinned
             self.selected_entry.updated_at = restored.updated_at
             self.selected_entry.accounts = restored.accounts
 
@@ -537,13 +543,132 @@ class Dashboard(ft.Container):
 
     def filtered_entries(self):
         reused = find_reused_passwords(self.vault)
+        group_names = {g.id: g.name for g in self.vault.groups}
         return filter_and_sort_entries(
             self.vault.entries,
             query=self.search_query,
             filter_mode=self.filter_mode,
             reused_passwords=reused,
             sort_mode=self.sort_mode,
+            group_id=self.selected_group_id,
+            group_names=group_names,
         )
+
+    def set_group_filter(self, group_id: str):
+        self.record_activity()
+        self.selected_group_id = group_id or ""
+        self.refresh()
+
+    def create_group(self, name: str, icon_key: str, color: str):
+        self.record_activity()
+        self.vault.groups.append(VaultGroup(name=name, icon_key=icon_key, color=color))
+        self.on_save(self.vault)
+        self.refresh()
+        self.show_snack(f"Created group '{name}'.", bgcolor=SUCCESS)
+
+    def update_group(self, group_id: str, name: str, icon_key: str, color: str):
+        self.record_activity()
+        for group in self.vault.groups:
+            if group.id == group_id:
+                group.name = name
+                group.icon_key = icon_key
+                group.color = color
+                break
+        self.on_save(self.vault)
+        self.refresh()
+
+    def move_group(self, group_id: str, direction: int):
+        self.record_activity()
+        groups = self.vault.groups
+        idx = next((i for i, g in enumerate(groups) if g.id == group_id), -1)
+        target = idx + direction
+        if idx < 0 or target < 0 or target >= len(groups):
+            return
+        groups[idx], groups[target] = groups[target], groups[idx]
+        self.on_save(self.vault)
+        self.refresh()
+
+    def delete_group(self, group_id: str):
+        self.record_activity()
+        self.vault.groups = [g for g in self.vault.groups if g.id != group_id]
+        for entry in self.vault.entries:
+            if entry.group_id == group_id:
+                entry.group_id = ""
+        if self.selected_group_id == group_id:
+            self.selected_group_id = ""
+        self.on_save(self.vault)
+        self.refresh()
+        self.show_snack("Group deleted. Entries kept as ungrouped.", bgcolor=SUCCESS)
+
+    def open_new_group_dialog(self, _e=None):
+        page = self.get_page()
+        if not page:
+            return
+        open_group_editor_dialog(page, tokens=self.tokens, on_save=self.create_group)
+
+    def open_manage_groups_dialog(self, _e=None):
+        page = self.get_page()
+        if not page:
+            return
+        open_manage_groups_dialog(
+            page,
+            self.vault,
+            tokens=self.tokens,
+            on_create_group=self.create_group,
+            on_update_group=self.update_group,
+            on_move_group=self.move_group,
+            on_delete_group=self.delete_group,
+        )
+
+    def toggle_entry_pin(self, entry):
+        self.record_activity()
+        entry.pinned = not bool(entry.pinned)
+        entry.updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        self.on_save(self.vault)
+        self.refresh()
+
+    def assign_entry_group(self, entry, group_id: str):
+        self.record_activity()
+        entry.group_id = group_id or ""
+        entry.updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        self.on_save(self.vault)
+        self.refresh()
+
+    def handle_entry_drop_on_group(self, e, target_group_id: str):
+        page = self.get_page()
+        src = getattr(e, "src", None)
+        if src is None and page is not None and getattr(e, "src_id", None) is not None:
+            try:
+                src = page.get_control(e.src_id)
+            except Exception:
+                src = None
+        entry_id = getattr(src, "data", None) if src is not None else None
+        if not entry_id:
+            return
+        entry = next((item for item in self.vault.entries if item.id == entry_id), None)
+        if entry is None:
+            return
+        new_gid = "" if target_group_id == UNGROUPED_FILTER else target_group_id
+        if entry.group_id == new_gid:
+            return
+        self.assign_entry_group(entry, new_gid)
+        if new_gid:
+            grp = next((g for g in self.vault.groups if g.id == new_gid), None)
+            dest = grp.name if grp else "group"
+        else:
+            dest = "Ungrouped"
+        self.show_snack(f"Moved '{entry.title or 'Untitled'}' to {dest}.", bgcolor=SUCCESS)
+
+    def toggle_group_sections(self, _e=None):
+        self.record_activity()
+        self.group_sections = not bool(self.group_sections)
+        self.refresh()
+
+    def open_all_items(self, _e=None):
+        self.record_activity()
+        self.selected_group_id = ""
+        self.filter_mode = "all"
+        self.select_entry(None)
 
     def _copy_sync(self, val):
         page = self.get_page()
@@ -724,8 +849,8 @@ class Dashboard(ft.Container):
         self.edit_mode = False
         self.refresh()
 
-    def get_offline_favicon(self, title, size=44):
-        return avatar_badge(title, size=size, font_size=18 if size >= 44 else 15)
+    def get_offline_favicon(self, title, size=44, url=""):
+        return avatar_badge(title, size=size, font_size=18 if size >= 44 else 15, url=url)
 
     def text_button(self, label, icon, on_click, selected=False):
         return ft.Container(
@@ -787,6 +912,247 @@ class Dashboard(ft.Container):
         )
         return self._search_input
 
+    def open_edit_group_dialog(self, group: VaultGroup):
+        page = self.get_page()
+        if not page:
+            return
+        open_group_editor_dialog(
+            page,
+            tokens=self.tokens,
+            group=group,
+            on_save=lambda name, icon_key, color, gid=group.id: self.update_group(gid, name, icon_key, color),
+        )
+
+    def _build_sidebar_groups_section(self):
+        counts: dict[str, int] = {}
+        ungrouped_count = 0
+        for entry in self.vault.entries:
+            if entry.group_id:
+                counts[entry.group_id] = counts.get(entry.group_id, 0) + 1
+            else:
+                ungrouped_count += 1
+
+        total_groups = len(self.vault.groups)
+
+        def group_nav_row(gid: str, label: str, count: int, badge: ft.Control, group_obj: VaultGroup | None = None, idx: int = -1):
+            active = (
+                not self.show_settings
+                and not self.show_generator
+                and self.selected_group_id == gid
+            )
+            trailing_controls: list[ft.Control] = [
+                ft.Text(
+                    str(count),
+                    size=11,
+                    color=PRIMARY if active else MUTED,
+                    font_family=MONO_FONT,
+                ),
+            ]
+            if group_obj is not None:
+                menu_items: list[ft.PopupMenuItem] = [
+                    ft.PopupMenuItem(
+                        content="Edit group",
+                        on_click=lambda _e, g=group_obj: self.open_edit_group_dialog(g),
+                    ),
+                ]
+                if idx > 0:
+                    menu_items.append(
+                        ft.PopupMenuItem(
+                            content="Move up",
+                            on_click=lambda _e, target=group_obj.id: self.move_group(target, -1),
+                        )
+                    )
+                if idx < total_groups - 1:
+                    menu_items.append(
+                        ft.PopupMenuItem(
+                            content="Move down",
+                            on_click=lambda _e, target=group_obj.id: self.move_group(target, 1),
+                        )
+                    )
+                menu_items.append(ft.PopupMenuItem())  # divider
+                menu_items.append(
+                    ft.PopupMenuItem(
+                        content=ft.Text("Delete group", size=13, color=ERROR),
+                        on_click=lambda _e, target=group_obj.id: self.delete_group(target),
+                    )
+                )
+                trailing_controls.append(
+                    ft.PopupMenuButton(
+                        tooltip="Group options",
+                        items=menu_items,
+                        content=ft.Container(
+                            width=22,
+                            height=24,
+                            border_radius=6,
+                            alignment=alignment_center(),
+                            content=ft.Icon(
+                                icon_or("MORE_VERT", ICONS.SETTINGS),
+                                size=14,
+                                color=PRIMARY if active else MUTED,
+                            ),
+                        ),
+                    )
+                )
+
+            row_container = ft.Container(
+                height=36,
+                border_radius=8,
+                bgcolor=ACCENT_SOFT if active else None,
+                border=border_all(1, PRIMARY if active else "transparent"),
+                padding=padding_only(left=8, right=4, top=4, bottom=4),
+                ink=True,
+                animate=smooth_anim(130),
+                on_click=lambda _e, target=gid: self._select_sidebar_group(target),
+                content=ft.Row(
+                    [
+                        badge,
+                        ft.Text(
+                            label,
+                            size=13,
+                            color=PRIMARY if active else TEXT,
+                            weight=ft.FontWeight.W_600 if active else ft.FontWeight.W_500,
+                            overflow=ft.TextOverflow.ELLIPSIS,
+                            expand=True,
+                        ),
+                        *trailing_controls,
+                    ],
+                    spacing=6,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                ),
+            )
+            if group_obj is not None and hasattr(ft, "GestureDetector"):
+                row_widget: ft.Control = ft.GestureDetector(
+                    content=row_container,
+                    on_secondary_tap=lambda _e, g=group_obj: self.open_edit_group_dialog(g),
+                )
+            else:
+                row_widget = row_container
+
+            if hasattr(ft, "DragTarget"):
+                def on_will_accept(_e, box=row_container):
+                    box.bgcolor = ACCENT_SOFT
+                    box.border = border_all(1.5, PRIMARY)
+                    try:
+                        if box.page is not None:
+                            box.update()
+                    except Exception:
+                        pass
+
+                def on_leave(_e, box=row_container, is_active=active):
+                    box.bgcolor = ACCENT_SOFT if is_active else None
+                    box.border = border_all(1, PRIMARY if is_active else "transparent")
+                    try:
+                        if box.page is not None:
+                            box.update()
+                    except Exception:
+                        pass
+
+                return ft.DragTarget(
+                    group="vault_entry",
+                    content=row_widget,
+                    on_will_accept=on_will_accept,
+                    on_leave=on_leave,
+                    on_accept=lambda e, target=gid: self.handle_entry_drop_on_group(e, target),
+                )
+            return row_widget
+
+        rows: list[ft.Control] = []
+        for idx, group in enumerate(self.vault.groups):
+            rows.append(
+                group_nav_row(
+                    group.id,
+                    group.name,
+                    counts.get(group.id, 0),
+                    group_glyph_badge(group.icon_key, group.color, size=22),
+                    group_obj=group,
+                    idx=idx,
+                )
+            )
+        if self.vault.groups and ungrouped_count > 0:
+            rows.append(
+                group_nav_row(
+                    UNGROUPED_FILTER,
+                    "Ungrouped",
+                    ungrouped_count,
+                    ft.Container(
+                        width=22,
+                        height=22,
+                        border_radius=6,
+                        bgcolor=SURFACE_LOW,
+                        alignment=alignment_center(),
+                        content=ft.Icon(icon_or("FOLDER_OUTLINED", ICONS.FOLDER), size=13, color=MUTED),
+                    ),
+                )
+            )
+        if not rows:
+            rows.append(
+                ft.Container(
+                    padding=padding_symmetric(horizontal=8, vertical=6),
+                    content=ft.Text("No groups yet", size=12, color=MUTED),
+                )
+            )
+
+        header = ft.Row(
+            [
+                ft.Text(
+                    "Groups",
+                    size=12,
+                    weight=ft.FontWeight.W_600,
+                    color=MUTED,
+                    expand=True,
+                ),
+                ft.IconButton(
+                    icon=icon_or("ADD_ROUNDED", ICONS.ADD),
+                    icon_size=16,
+                    icon_color=MUTED,
+                    tooltip="New group",
+                    width=28,
+                    height=28,
+                    on_click=self.open_new_group_dialog,
+                ),
+            ],
+            spacing=4,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        )
+
+        footer: list[ft.Control] = []
+        if self.vault.groups:
+            footer.append(
+                ft.Container(
+                    padding=padding_symmetric(horizontal=8, vertical=4),
+                    border_radius=6,
+                    ink=True,
+                    on_click=self.open_manage_groups_dialog,
+                    content=ft.Text("Manage groups", size=12, color=MUTED, weight=ft.FontWeight.W_500),
+                )
+            )
+
+        return ft.Column(
+            [
+                ft.Divider(color=BORDER, height=1),
+                header,
+                ft.Container(
+                    expand=True,
+                    clip_behavior=ft.ClipBehavior.HARD_EDGE,
+                    content=ft.Column(
+                        rows,
+                        spacing=3,
+                        scroll=ft.ScrollMode.HIDDEN,
+                    ),
+                ),
+                *footer,
+            ],
+            spacing=6,
+            expand=True,
+        )
+
+    def _select_sidebar_group(self, group_id: str):
+        self.record_activity()
+        self.show_settings = False
+        self.show_generator = False
+        self.selected_group_id = group_id
+        self.refresh()
+
     def build_sidebar(self):
         return ft.Container(
             width=252,
@@ -813,22 +1179,24 @@ class Dashboard(ft.Container):
                         ],
                         spacing=10,
                     ),
-                    ft.Container(height=16),
+                    ft.Container(height=12),
                     self.text_button(
                         "All Items",
                         ICONS.LIST,
-                        lambda e: self.select_entry(None),
-                        selected=not self.show_settings and not self.show_generator and self.selected_entry is None,
+                        self.open_all_items,
+                        selected=not self.show_settings and not self.show_generator and not self.selected_group_id,
                     ),
                     self.text_button("Add Platform", ICONS.ADD, self.add_new_entry),
                     self.text_button("Generator", ICONS.PASSWORD, self.open_generator),
-                    ft.Container(expand=True),
+                    ft.Container(height=6),
+                    self._build_sidebar_groups_section(),
+                    ft.Divider(color=BORDER, height=1),
                     self.text_button("Settings", ICONS.SETTINGS, self.open_settings, selected=self.show_settings),
                     self.text_button("Lock Vault", ICONS.LOCK, self.request_lock),
                     self.text_button("Shutdown", icon_or("POWER_SETTINGS_NEW", icon_or("POWER", ICONS.CLOSE)), self.request_shutdown),
                 ],
                 expand=True,
-                spacing=6,
+                spacing=4,
             ),
         )
 
@@ -850,17 +1218,27 @@ class Dashboard(ft.Container):
                 ),
             )
 
-        is_custom_sort = self.sort_mode != "title_asc"
+        is_custom_sort = self.sort_mode != "title_asc" or self.group_sections
+        sort_items = [
+            ft.PopupMenuItem(
+                content=label,
+                checked=(self.sort_mode == mode),
+                on_click=lambda _e, m=mode: self.set_sort_mode(m),
+            )
+            for mode, label in SORT_OPTIONS
+        ]
+        if self.vault.groups:
+            sort_items.append(ft.PopupMenuItem())  # divider
+            sort_items.append(
+                ft.PopupMenuItem(
+                    content="Group sections",
+                    checked=bool(self.group_sections),
+                    on_click=self.toggle_group_sections,
+                )
+            )
         sort_menu = ft.PopupMenuButton(
             tooltip=f"Sort: {sort_label(self.sort_mode)}",
-            items=[
-                ft.PopupMenuItem(
-                    content=label,
-                    checked=(self.sort_mode == mode),
-                    on_click=lambda _e, m=mode: self.set_sort_mode(m),
-                )
-                for mode, label in SORT_OPTIONS
-            ],
+            items=sort_items,
             content=ft.Container(
                 width=32,
                 height=30,
@@ -876,26 +1254,105 @@ class Dashboard(ft.Container):
             ),
         )
 
+        filter_controls: list[ft.Control] = [
+            chip("all", "All"),
+            chip("pinned", "Pinned"),
+            chip("weak", "Weak"),
+            chip("reused", "Reused"),
+        ]
+
+        if self.is_mobile:
+            filter_controls.append(ft.Container(width=1, height=18, bgcolor=BORDER))
+            for group in self.vault.groups:
+                g_active = self.selected_group_id == group.id
+                filter_controls.append(
+                    ft.Container(
+                        padding=padding_symmetric(horizontal=9, vertical=4),
+                        border_radius=999,
+                        bgcolor=ACCENT_SOFT if g_active else SURFACE_LOW,
+                        border=border_all(1, PRIMARY if g_active else "transparent"),
+                        ink=True,
+                        on_click=lambda _e, gid=group.id: self.set_group_filter("" if g_active else gid),
+                        content=ft.Row(
+                            [
+                                group_glyph_badge(group.icon_key, group.color, size=16),
+                                ft.Text(
+                                    group.name,
+                                    size=12,
+                                    weight=ft.FontWeight.W_600 if g_active else ft.FontWeight.W_500,
+                                    color=PRIMARY if g_active else MUTED,
+                                ),
+                            ],
+                            spacing=5,
+                            tight=True,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        ),
+                    )
+                )
+            filter_controls.append(
+                ft.Container(
+                    width=28,
+                    height=28,
+                    border_radius=999,
+                    bgcolor=SURFACE_LOW,
+                    alignment=alignment_center(),
+                    ink=True,
+                    tooltip="New or manage groups",
+                    on_click=self.open_manage_groups_dialog if self.vault.groups else self.open_new_group_dialog,
+                    content=ft.Icon(icon_or("ADD_ROUNDED", ICONS.ADD), size=16, color=MUTED),
+                )
+            )
+
         return ft.Row(
             [
                 ft.Row(
-                    [
-                        chip("all", "All"),
-                        chip("weak", "Weak"),
-                        chip("reused", "Reused"),
-                    ],
+                    filter_controls,
                     spacing=6,
                     tight=True,
+                    scroll=ft.ScrollMode.HIDDEN,
+                    expand=True,
                 ),
-                ft.Container(expand=True),
                 sort_menu,
             ],
+            spacing=6,
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
         )
 
     def build_entry_tile(self, entry):
         selected = self.selected_entry == entry and not self.show_settings and not self.show_generator
-        return ft.Container(
+        entry_group = next((g for g in self.vault.groups if g.id == entry.group_id), None)
+        title_row_controls: list[ft.Control] = [
+            ft.Text(
+                entry.title or "Untitled",
+                size=15,
+                color=TEXT,
+                weight=ft.FontWeight.W_600,
+                overflow=ft.TextOverflow.ELLIPSIS,
+                expand=True,
+            ),
+        ]
+        if entry.pinned:
+            title_row_controls.append(
+                ft.Icon(icon_or("PUSH_PIN_ROUNDED", ICONS.PUSH_PIN), size=13, color=PRIMARY)
+            )
+        subtitle_text = entry.url or f"{len(entry.accounts)} account(s)"
+        subtitle_controls: list[ft.Control] = []
+        if entry_group is not None:
+            subtitle_controls.append(
+                ft.Container(width=6, height=6, border_radius=999, bgcolor=entry_group.color)
+            )
+            if not entry.url:
+                subtitle_text = f"{entry_group.name} · {len(entry.accounts)} account(s)"
+        subtitle_controls.append(
+            ft.Text(
+                subtitle_text,
+                size=12,
+                color=MUTED,
+                overflow=ft.TextOverflow.ELLIPSIS,
+                expand=True,
+            )
+        )
+        tile = ft.Container(
             height=74,
             border_radius=10,
             bgcolor=ACCENT_SOFT if selected else SURFACE,
@@ -907,16 +1364,11 @@ class Dashboard(ft.Container):
             content=ft.Row(
                 [
                     ft.Container(width=3, height=40, border_radius=4, bgcolor=PRIMARY if selected else "transparent"),
-                    self.get_offline_favicon(entry.title, size=42),
+                    self.get_offline_favicon(entry.title, size=42, url=entry.url),
                     ft.Column(
                         [
-                            ft.Text(entry.title or "Untitled", size=15, color=TEXT, weight=ft.FontWeight.W_600, overflow=ft.TextOverflow.ELLIPSIS),
-                            ft.Text(
-                                entry.url or f"{len(entry.accounts)} account(s)",
-                                size=12,
-                                color=MUTED,
-                                overflow=ft.TextOverflow.ELLIPSIS,
-                            ),
+                            ft.Row(title_row_controls, spacing=4, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                            ft.Row(subtitle_controls, spacing=5, vertical_alignment=ft.CrossAxisAlignment.CENTER),
                         ],
                         expand=True,
                         spacing=2,
@@ -935,12 +1387,84 @@ class Dashboard(ft.Container):
                 spacing=8,
             ),
         )
+        if not self.is_mobile and hasattr(ft, "Draggable"):
+            feedback = ft.Container(
+                padding=padding_symmetric(horizontal=10, vertical=8),
+                border_radius=10,
+                bgcolor=SURFACE,
+                border=border_all(1.5, PRIMARY),
+                content=ft.Row(
+                    [
+                        self.get_offline_favicon(entry.title, size=24, url=entry.url),
+                        ft.Text(
+                            entry.title or "Untitled",
+                            size=13,
+                            weight=ft.FontWeight.W_600,
+                            color=TEXT,
+                        ),
+                    ],
+                    spacing=8,
+                    tight=True,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                ),
+            )
+            return ft.Draggable(
+                group="vault_entry",
+                data=entry.id,
+                content=tile,
+                content_when_dragging=ft.Container(
+                    height=74,
+                    border_radius=10,
+                    bgcolor=SURFACE_LOW,
+                    border=border_all(1, BORDER),
+                    opacity=0.45,
+                ),
+                content_feedback=feedback,
+            )
+        return tile
+
+    def _section_header(self, label: str, count: int, badge: ft.Control | None = None):
+        items: list[ft.Control] = []
+        if badge is not None:
+            items.append(badge)
+        items.append(
+            ft.Text(label, size=12, weight=ft.FontWeight.W_600, color=MUTED, expand=True)
+        )
+        items.append(ft.Text(str(count), size=11, color=MUTED, font_family=MONO_FONT))
+        return ft.Container(
+            padding=padding_only(left=4, right=4, top=6, bottom=2),
+            content=ft.Row(items, spacing=6, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+        )
 
     def _entry_list_controls(self):
         entries = self.filtered_entries()
-        list_controls = [self.build_entry_tile(entry) for entry in entries]
+        if self.group_sections and self.vault.groups and not self.selected_group_id and entries:
+            list_controls: list[ft.Control] = []
+            pinned_items = [e for e in entries if e.pinned]
+            rest = [e for e in entries if not e.pinned]
+            if pinned_items:
+                list_controls.append(self._section_header("Pinned", len(pinned_items)))
+                list_controls.extend(self.build_entry_tile(e) for e in pinned_items)
+            for group in self.vault.groups:
+                bucket = [e for e in rest if e.group_id == group.id]
+                if bucket:
+                    list_controls.append(
+                        self._section_header(
+                            group.name,
+                            len(bucket),
+                            group_glyph_badge(group.icon_key, group.color, size=16),
+                        )
+                    )
+                    list_controls.extend(self.build_entry_tile(e) for e in bucket)
+            known_ids = {g.id for g in self.vault.groups}
+            ungrouped = [e for e in rest if e.group_id not in known_ids]
+            if ungrouped:
+                list_controls.append(self._section_header("Ungrouped", len(ungrouped)))
+                list_controls.extend(self.build_entry_tile(e) for e in ungrouped)
+        else:
+            list_controls = [self.build_entry_tile(entry) for entry in entries]
         if not list_controls:
-            has_filter = bool(self.search_query.strip()) or self.filter_mode != "all"
+            has_filter = bool(self.search_query.strip()) or self.filter_mode != "all" or bool(self.selected_group_id)
             icon_src = "icons/search_empty.svg" if has_filter else "icons/empty_vault.svg"
             title = "No matching items" if has_filter else "Your vault is empty"
             subtitle = "Try another keyword or filter." if has_filter else "Add your first platform to get started."
@@ -1233,6 +1757,9 @@ class Dashboard(ft.Container):
             on_open_url=self._open_url_sync,
             on_open_generator=self.open_generator_for_account,
             register_dirty_badge=lambda ctrl: setattr(self, "_dirty_badge_control", ctrl),
+            groups=self.vault.groups,
+            on_toggle_pin=lambda _e=None, entry=current_entry: self.toggle_entry_pin(entry),
+            on_assign_group=lambda gid, entry=current_entry: self.assign_entry_group(entry, gid),
         )
 
     def build_entry_detail(self, entry):

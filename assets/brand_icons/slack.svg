@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <rect width="24" height="24" rx="6" fill="#4A154B"/>
+  <!-- Cyan (top-left) -->
+  <rect x="5.2" y="8.65" width="6.25" height="2.75" rx="1.375" fill="#36C5F0"/>
+  <path d="M8.65 5.2a1.375 1.375 0 1 1 2.75 0v1.375a1.375 1.375 0 0 1-1.375 1.375H8.65Z" fill="#36C5F0"/>
+  <!-- Green (top-right) -->
+  <rect x="12.6" y="5.2" width="2.75" height="6.25" rx="1.375" fill="#2EB67D"/>
+  <path d="M18.8 8.65a1.375 1.375 0 1 1 0 2.75h-1.375a1.375 1.375 0 0 1-1.375-1.375V8.65Z" fill="#2EB67D"/>
+  <!-- Yellow (bottom-right) -->
+  <rect x="12.55" y="12.6" width="6.25" height="2.75" rx="1.375" fill="#ECB22E"/>
+  <path d="M15.35 18.8a1.375 1.375 0 1 1-2.75 0v-1.375a1.375 1.375 0 0 1 1.375-1.375h1.375Z" fill="#ECB22E"/>
+  <!-- Pink/Red (bottom-left) -->
+  <rect x="8.65" y="12.55" width="2.75" height="6.25" rx="1.375" fill="#E01E5A"/>
+  <path d="M5.2 15.35a1.375 1.375 0 1 1 0-2.75h1.375a1.375 1.375 0 0 1 1.375 1.375v1.375Z" fill="#E01E5A"/>
+</svg>

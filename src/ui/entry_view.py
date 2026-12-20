@@ -7,8 +7,8 @@ from typing import Callable
 
 import flet as ft
 
-from src.models import Account, Entry, Vault
-from src.ui.components import avatar_badge, password_strength, strength_meter
+from src.models import Account, Entry, Vault, VaultGroup
+from src.ui.components import avatar_badge, group_glyph_badge, password_strength, strength_meter
 from src.ui.theme import (
     ICONS,
     LIGHT_TOKENS,
@@ -79,31 +79,53 @@ def _entry_weakest_ratio(entry: Entry) -> float:
     return min(password_strength(acc.password)[0] for acc in entry.accounts)
 
 
+UNGROUPED_FILTER = "__ungrouped__"
+
+
 def filter_and_sort_entries(
     entries: list[Entry],
     query: str = "",
     filter_mode: str = "all",
     reused_passwords: set[str] | None = None,
     sort_mode: str = "title_asc",
+    group_id: str = "",
+    group_names: dict[str, str] | None = None,
 ) -> list[Entry]:
-    """Filter entries by search query and security mode, then apply sort_mode."""
+    """Filter entries by search query, group, and security mode, then apply sort_mode.
+
+    Pinned entries always float to the top while preserving sort_mode order inside each tier.
+    """
     normalized_query = (query or "").strip().lower()
     reused = reused_passwords or set()
     mode = (filter_mode or "all").strip().lower()
     sort_key = (sort_mode or "title_asc").strip().lower()
+    selected_group = (group_id or "").strip()
+    gnames = group_names or {}
 
     matched: list[Entry] = []
     for entry in entries:
+        if selected_group == UNGROUPED_FILTER:
+            if entry.group_id:
+                continue
+        elif selected_group:
+            if entry.group_id != selected_group:
+                continue
+
         if normalized_query:
             haystacks = [
                 (entry.title or "").lower(),
                 (entry.url or "").lower(),
+                (entry.notes or "").lower(),
+                (gnames.get(entry.group_id, "") or "").lower(),
                 *((acc.username or "").lower() for acc in entry.accounts),
             ]
             if not any(normalized_query in text for text in haystacks):
                 continue
 
-        if mode == "weak":
+        if mode == "pinned":
+            if not entry.pinned:
+                continue
+        elif mode == "weak":
             has_weak = any(
                 password_strength(acc.password)[2] in {"weak", "empty"}
                 for acc in entry.accounts
@@ -131,6 +153,9 @@ def filter_and_sort_entries(
         matched.sort(key=lambda item: (item.updated_at or "", (item.title or "").lower()), reverse=True)
     else:
         matched.sort(key=lambda item: (item.title or "").lower())
+
+    # Stable sort keeps the active sort order inside pinned and unpinned sections.
+    matched.sort(key=lambda item: 0 if item.pinned else 1)
     return matched
 
 
@@ -474,10 +499,15 @@ def build_entry_detail_view(
     on_open_url: Callable[[str], None],
     on_open_generator: Callable,
     register_dirty_badge: Callable[[ft.Control], None] | None = None,
+    groups: list[VaultGroup] | None = None,
+    on_toggle_pin: Callable | None = None,
+    on_assign_group: Callable[[str], None] | None = None,
 ) -> ft.Container:
     """Build the Entry Detail panel in either View Mode or Edit Mode."""
     outer_pad = padding_symmetric(horizontal=12 if is_mobile else 20, vertical=12 if is_mobile else 14)
     title_text = (entry.title or "").strip() or "Untitled entry"
+    group_list = groups or []
+    active_group = next((g for g in group_list if g.id == entry.group_id), None)
 
     if not edit_mode:
         # ---- VIEW MODE ----
@@ -496,7 +526,60 @@ def build_entry_detail_view(
                 )
             )
 
-        header_actions = ft.Row(
+        header_action_items: list[ft.Control] = []
+        if on_assign_group is not None and group_list:
+            move_items: list[ft.PopupMenuItem] = [
+                ft.PopupMenuItem(
+                    content="No group",
+                    checked=(not entry.group_id),
+                    on_click=lambda _e: on_assign_group(""),
+                ),
+            ]
+            for grp in group_list:
+                move_items.append(
+                    ft.PopupMenuItem(
+                        checked=(entry.group_id == grp.id),
+                        on_click=lambda _e, gid=grp.id: on_assign_group(gid),
+                        content=ft.Row(
+                            [
+                                group_glyph_badge(grp.icon_key, grp.color, size=18),
+                                ft.Text(grp.name, size=13, color=tokens.text),
+                            ],
+                            spacing=8,
+                            tight=True,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        ),
+                    )
+                )
+            header_action_items.append(
+                ft.PopupMenuButton(
+                    tooltip="Move to group",
+                    items=move_items,
+                    content=ft.Container(
+                        width=36,
+                        height=36,
+                        border_radius=8,
+                        alignment=ft.Alignment.CENTER if hasattr(ft, "Alignment") else ft.alignment.center,
+                        content=ft.Icon(
+                            icon_or("DRIVE_FILE_MOVE_OUTLINED", icon_or("FOLDER_OUTLINED", ICONS.FOLDER)),
+                            size=19,
+                            color=tokens.accent if active_group is not None else tokens.muted,
+                        ),
+                    ),
+                )
+            )
+        if on_toggle_pin is not None:
+            header_action_items.append(
+                ft.IconButton(
+                    icon=icon_or("PUSH_PIN_ROUNDED", ICONS.PUSH_PIN)
+                    if entry.pinned
+                    else icon_or("PUSH_PIN_OUTLINED", ICONS.PUSH_PIN),
+                    icon_color=tokens.accent if entry.pinned else tokens.muted,
+                    tooltip="Unpin entry" if entry.pinned else "Pin to top",
+                    on_click=on_toggle_pin,
+                )
+            )
+        header_action_items.extend(
             [
                 ft.OutlinedButton(
                     content="Edit",
@@ -510,15 +593,48 @@ def build_entry_detail_view(
                     tooltip="Delete entry",
                     on_click=on_delete,
                 ),
-            ],
+            ]
+        )
+
+        header_actions = ft.Row(
+            header_action_items,
             spacing=4,
             tight=True,
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
         )
 
+        meta_chips: list[ft.Control] = []
+        if active_group is not None:
+            meta_chips.append(
+                ft.Container(
+                    bgcolor=tokens.surface_raised,
+                    border=border_all(1, tokens.divider),
+                    border_radius=999,
+                    padding=padding_symmetric(horizontal=8, vertical=2),
+                    content=ft.Row(
+                        [
+                            group_glyph_badge(active_group.icon_key, active_group.color, size=16),
+                            ft.Text(active_group.name, size=11, color=tokens.text, weight=ft.FontWeight.W_500),
+                        ],
+                        spacing=5,
+                        tight=True,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                )
+            )
+        if entry.pinned:
+            meta_chips.append(
+                ft.Container(
+                    bgcolor=tokens.accent_soft,
+                    border_radius=999,
+                    padding=padding_symmetric(horizontal=8, vertical=2),
+                    content=ft.Text("Pinned", size=11, color=tokens.accent, weight=ft.FontWeight.W_600),
+                )
+            )
+
         header_identity = ft.Row(
             [
-                avatar_badge(title_text, size=48 if not is_mobile else 42, font_size=19),
+                avatar_badge(title_text, size=48 if not is_mobile else 42, font_size=19, url=entry.url),
                 ft.Column(
                     [
                         ft.Text(
@@ -527,9 +643,10 @@ def build_entry_detail_view(
                             weight=ft.FontWeight.W_700,
                             color=tokens.text,
                         ),
+                        *([ft.Row(meta_chips, spacing=6, tight=True)] if meta_chips else []),
                         *url_controls,
                     ],
-                    spacing=2,
+                    spacing=3,
                     tight=True,
                     expand=True,
                 ),
@@ -641,7 +758,7 @@ def build_entry_detail_view(
 
     edit_header_identity = ft.Row(
         [
-            avatar_badge(title_text, size=48 if not is_mobile else 42, font_size=19),
+            avatar_badge(title_text, size=48 if not is_mobile else 42, font_size=19, url=entry.url),
             ft.Column(
                 [
                     ft.Text(
@@ -749,10 +866,39 @@ def build_entry_detail_view(
         style=outlined_button_style(tokens, accent=True),
     )
 
+    group_dropdown = ft.Dropdown(
+        label="Group",
+        value=entry.group_id if any(g.id == entry.group_id for g in group_list) else "",
+        border_color=tokens.divider,
+        focused_border_color=tokens.accent,
+        bgcolor=tokens.surface,
+        border_radius=8,
+        dense=True,
+        text_size=13,
+        options=[
+            ft.dropdown.Option(key="", text="No group"),
+            *(ft.dropdown.Option(key=g.id, text=g.name) for g in group_list),
+        ],
+        on_select=lambda e: on_update_entry("group_id", e.control.value or ""),
+        expand=True,
+    )
+    pin_checkbox = ft.Checkbox(
+        label="Pin to top",
+        value=bool(entry.pinned),
+        active_color=tokens.accent,
+        label_style=ft.TextStyle(color=tokens.text, size=13),
+        on_change=lambda e: on_update_entry("pinned", bool(e.control.value)),
+    )
+    org_row = ft.Row(
+        [group_dropdown, pin_checkbox] if group_list else [pin_checkbox],
+        spacing=10,
+        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+    )
+
     meta_fields: list[ft.Control] = (
-        [title_field, url_field, notes_field]
+        [title_field, url_field, org_row, notes_field]
         if is_mobile
-        else [ft.Row([title_field, url_field], spacing=10), notes_field]
+        else [ft.Row([title_field, url_field], spacing=10), org_row, notes_field]
     )
     meta_card = ft.Container(
         bgcolor=tokens.surface,

@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <defs>
+    <clipPath id="steam-bg">
+      <rect width="24" height="24" rx="6"/>
+    </clipPath>
+  </defs>
+  <rect width="24" height="24" rx="6" fill="#171A21"/>
+  <g clip-path="url(#steam-bg)">
+    <path d="M 10.64 17.98 L 17.27 12.39 L 10.81 6.89 L 6.35 14.34 Z" fill="#FFFFFF"/>
+    <circle cx="14.5" cy="9.1" r="4.3" fill="#FFFFFF"/>
+    <circle cx="14.5" cy="9.1" r="2.7" fill="#171A21"/>
+    <circle cx="14.5" cy="9.1" r="1.6" fill="#FFFFFF"/>
+    <circle cx="8.8" cy="15.8" r="2.85" fill="#FFFFFF"/>
+    <circle cx="8.8" cy="15.8" r="1.95" fill="#171A21"/>
+    <path d="M -1.5 11.2 L 9.05 14.9 A 1.05 1.05 0 0 1 8.35 16.85 L -1.5 13.45 Z" fill="#FFFFFF"/>
+  </g>
+</svg>

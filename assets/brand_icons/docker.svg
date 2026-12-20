@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <rect width="24" height="24" rx="6" fill="#2496ED"/>
+  <!-- Containers row 1 (bottom) -->
+  <rect x="4.6" y="10.2" width="2.35" height="2.1" rx="0.3" fill="#FFFFFF"/>
+  <rect x="7.4" y="10.2" width="2.35" height="2.1" rx="0.3" fill="#FFFFFF"/>
+  <rect x="10.2" y="10.2" width="2.35" height="2.1" rx="0.3" fill="#FFFFFF"/>
+  <rect x="13.0" y="10.2" width="2.35" height="2.1" rx="0.3" fill="#FFFFFF"/>
+  <!-- Containers row 2 (top) -->
+  <rect x="7.4" y="7.65" width="2.35" height="2.1" rx="0.3" fill="#FFFFFF"/>
+  <rect x="10.2" y="7.65" width="2.35" height="2.1" rx="0.3" fill="#FFFFFF"/>
+  <!-- Whale body with tail -->
+  <path d="M3.6 13.1h13.2c.55-.85.5-1.9.15-2.5.95.15 1.65.7 1.9 1.4.8-.18 1.45-.05 1.95.28-.35.8-.95 1.35-1.85 1.45-.85 2.75-3.45 4.5-7.45 4.5-4.7 0-7.75-2.05-7.9-5.13Z" fill="#FFFFFF"/>
+</svg>

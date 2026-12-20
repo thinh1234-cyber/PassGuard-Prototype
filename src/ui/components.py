@@ -7,6 +7,7 @@ import hashlib
 
 import flet as ft
 
+from src.platform_icons import brand_icon_src, group_glyph_src, resolve_brand_icon, smart_monogram
 from src.ui.theme import (
     LIGHT_TOKENS,
     MONO_FONT,
@@ -35,19 +36,63 @@ def avatar_color_for(title: str) -> str:
     return _AVATAR_PALETTE[int(digest, 16) % len(_AVATAR_PALETTE)]
 
 
-def avatar_badge(title: str, size: int = 44, font_size: int = 17) -> ft.Container:
-    letter = title.strip()[0].upper() if title and title.strip() else "?"
+def avatar_badge(
+    title: str,
+    size: int = 44,
+    font_size: int = 17,
+    url: str = "",
+) -> ft.Container:
+    brand_key = resolve_brand_icon(title, url)
+    if brand_key:
+        return ft.Container(
+            width=size,
+            height=size,
+            border_radius=max(8, size // 4),
+            clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+            alignment=alignment_center(),
+            content=ft.Image(
+                src=brand_icon_src(brand_key),
+                width=size,
+                height=size,
+                fit=getattr(ft.BoxFit, "CONTAIN", None),
+            ),
+        )
+
+    monogram = smart_monogram(title)
+    adjusted_size = font_size if len(monogram) == 1 else max(11, font_size - 2)
     return ft.Container(
         width=size,
         height=size,
-        border_radius=10,
+        border_radius=max(8, size // 4),
         bgcolor=avatar_color_for(title),
         alignment=alignment_center(),
         content=ft.Text(
-            letter,
+            monogram,
             color="#FFFFFF",
-            size=font_size,
+            size=adjusted_size,
             weight=ft.FontWeight.BOLD,
+        ),
+    )
+
+
+def group_glyph_badge(
+    icon_key: str,
+    color: str = "#0F766E",
+    size: int = 28,
+) -> ft.Container:
+    """Render a Codex-style minimalist SVG glyph on a muted color swatch."""
+    glyph_size = max(14, int(size * 0.56))
+    return ft.Container(
+        width=size,
+        height=size,
+        border_radius=max(6, size // 4),
+        bgcolor=color or "#0F766E",
+        alignment=alignment_center(),
+        content=ft.Image(
+            src=group_glyph_src(icon_key),
+            width=glyph_size,
+            height=glyph_size,
+            fit=getattr(ft.BoxFit, "CONTAIN", None),
         ),
     )
 
