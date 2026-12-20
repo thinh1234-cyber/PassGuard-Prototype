@@ -23,6 +23,7 @@ from src.ui.theme import (
     ghost_button_style,
     icon_or,
     outlined_button_style,
+    padding_only,
     padding_symmetric,
     primary_button_style,
 )
@@ -58,6 +59,16 @@ def _open_dialog(page: ft.Page, dialog: ft.AlertDialog) -> None:
     page.update()
 
 
+def _dialog_content_width(page: ft.Page, *, desktop_width: int, min_width: int = 232) -> tuple[int, bool]:
+    """Compute a responsive AlertDialog content width for phone and desktop viewports."""
+    raw_width = getattr(page, "width", None)
+    if isinstance(raw_width, (int, float)) and raw_width > 0:
+        is_compact = raw_width < 520
+        available = int(raw_width) - 64
+        return max(min_width, min(desktop_width, available)), is_compact
+    return min(desktop_width, 300), False
+
+
 def open_group_editor_dialog(
     page: ft.Page,
     *,
@@ -67,6 +78,15 @@ def open_group_editor_dialog(
 ) -> None:
     """Open a Codex-style New/Edit Group dialog with SVG glyph + color picker."""
     is_edit = group is not None
+    content_width, is_compact = _dialog_content_width(page, desktop_width=310, min_width=240)
+    chunk_size = 7
+    glyph_gap = 4 if is_compact else 6
+    tile_size = max(28, min(36, (content_width - (chunk_size - 1) * glyph_gap) // chunk_size))
+    icon_size = max(16, min(18, tile_size - 14))
+    swatch_count = len(GROUP_COLOR_SWATCHES)
+    swatch_gap = 4 if is_compact else 6
+    swatch_size = max(22, min(26, (content_width - max(1, swatch_count - 1) * swatch_gap) // max(1, swatch_count)))
+
     selected = {
         "icon_key": group.icon_key if group and group.icon_key in GROUP_GLYPH_KEYS else "folder",
         "color": group.color if group and group.color else GROUP_COLOR_SWATCHES[0],
@@ -76,7 +96,7 @@ def open_group_editor_dialog(
         label="Group name",
         value=group.name if group else "",
         hint_text="e.g. Banking, Public Services, Work",
-        autofocus=True,
+        autofocus=not is_compact,
         bgcolor=tokens.surface,
         border_color=tokens.outline,
         focused_border_color=tokens.accent,
@@ -120,13 +140,12 @@ def open_group_editor_dialog(
         refresh_preview_and_selection()
 
     glyph_rows: list[ft.Row] = []
-    chunk_size = 7
     for idx in range(0, len(GROUP_GLYPH_KEYS), chunk_size):
         row_items: list[ft.Control] = []
         for key in GROUP_GLYPH_KEYS[idx : idx + chunk_size]:
             tile = ft.Container(
-                width=36,
-                height=36,
+                width=tile_size,
+                height=tile_size,
                 border_radius=8,
                 alignment=alignment_center(),
                 ink=True,
@@ -134,8 +153,8 @@ def open_group_editor_dialog(
                 on_click=lambda _e, k=key: pick_glyph(k),
                 content=ft.Image(
                     src=group_glyph_src(key),
-                    width=18,
-                    height=18,
+                    width=icon_size,
+                    height=icon_size,
                     color=tokens.text,
                     fit=getattr(ft.BoxFit, "CONTAIN", None),
                 ),
@@ -145,7 +164,7 @@ def open_group_editor_dialog(
         glyph_rows.append(
             ft.Row(
                 row_items,
-                spacing=6,
+                spacing=glyph_gap,
                 alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
             )
         )
@@ -153,8 +172,8 @@ def open_group_editor_dialog(
     swatch_controls: list[ft.Control] = []
     for color in GROUP_COLOR_SWATCHES:
         tile = ft.Container(
-            width=26,
-            height=26,
+            width=swatch_size,
+            height=swatch_size,
             border_radius=999,
             bgcolor=color,
             ink=True,
@@ -177,8 +196,13 @@ def open_group_editor_dialog(
 
     dialog = ft.AlertDialog(
         modal=False,
+        scrollable=True,
         bgcolor=tokens.surface,
         shape=ft.RoundedRectangleBorder(radius=14),
+        inset_padding=padding_symmetric(horizontal=16, vertical=16),
+        title_padding=padding_only(left=16, right=16, top=16, bottom=6),
+        content_padding=padding_only(left=16, right=16, top=8, bottom=8),
+        actions_padding=padding_only(left=16, right=16, top=4, bottom=12),
         title=ft.Text(
             "Edit group" if is_edit else "New group",
             size=17,
@@ -186,7 +210,7 @@ def open_group_editor_dialog(
             color=tokens.text,
         ),
         content=ft.Container(
-            width=300,
+            width=content_width,
             content=ft.Column(
                 [
                     ft.Row(
@@ -199,12 +223,12 @@ def open_group_editor_dialog(
                     ),
                     error_text,
                     ft.Text("Icon", size=12, weight=ft.FontWeight.W_600, color=tokens.muted),
-                    ft.Column(glyph_rows, spacing=6, tight=True),
+                    ft.Column(glyph_rows, spacing=glyph_gap, tight=True),
                     ft.Text("Color", size=12, weight=ft.FontWeight.W_600, color=tokens.muted),
                     ft.Row(
                         swatch_controls,
-                        spacing=8,
-                        alignment=ft.MainAxisAlignment.START,
+                        spacing=swatch_gap,
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                     ),
                 ],
                 spacing=10,
@@ -240,6 +264,7 @@ def open_manage_groups_dialog(
     on_delete_group: Callable[[str], None],
 ) -> None:
     """Open a dialog to create, edit, reorder, or delete Vault groups."""
+    content_width, is_compact = _dialog_content_width(page, desktop_width=420, min_width=240)
     body = ft.Column(spacing=6, tight=True, scroll=ft.ScrollMode.HIDDEN)
 
     def count_entries_in(group_id: str) -> int:
@@ -342,8 +367,13 @@ def open_manage_groups_dialog(
 
     dialog = ft.AlertDialog(
         modal=False,
+        scrollable=False,
         bgcolor=tokens.surface,
         shape=ft.RoundedRectangleBorder(radius=14),
+        inset_padding=padding_symmetric(horizontal=16, vertical=16),
+        title_padding=padding_only(left=16, right=16, top=16, bottom=6),
+        content_padding=padding_only(left=16, right=16, top=8, bottom=8),
+        actions_padding=padding_only(left=16, right=16, top=4, bottom=12),
         title=ft.Row(
             [
                 ft.Text(
@@ -354,7 +384,7 @@ def open_manage_groups_dialog(
                     expand=True,
                 ),
                 flet_button(
-                    "New group",
+                    "New" if is_compact else "New group",
                     icon=icon_or("ADD_ROUNDED", ICONS.ADD),
                     style=outlined_button_style(tokens, accent=True),
                     on_click=lambda _e: open_group_editor_dialog(
@@ -371,8 +401,8 @@ def open_manage_groups_dialog(
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
         ),
         content=ft.Container(
-            width=420,
-            height=300,
+            width=content_width,
+            height=280 if is_compact else 300,
             content=body,
         ),
         actions=[
