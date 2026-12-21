@@ -2655,7 +2655,76 @@ class Dashboard(ft.Container):
         )
 
     def open_import_password_dialog(self):
-        password_field = ft.TextField(label="Import Vault Password", password=True, can_reveal_password=True, width=320, bgcolor=SURFACE_LOW, border_color=OUTLINE, focused_border_color=PRIMARY, color=TEXT)
+        import_mode = {"merge": True}
+        mode_hint = ft.Text(
+            "Keeps the newest copy of each entry and adds new entries/groups.",
+            size=12,
+            color=MUTED,
+        )
+        merge_pill = ft.Container(
+            expand=True,
+            padding=padding_symmetric(horizontal=10, vertical=7),
+            border_radius=10,
+            alignment=alignment_center(),
+            ink=True,
+        )
+        replace_pill = ft.Container(
+            expand=True,
+            padding=padding_symmetric(horizontal=10, vertical=7),
+            border_radius=10,
+            alignment=alignment_center(),
+            ink=True,
+        )
+        action_btn = flet_button("Merge", icon=ICONS.UPLOAD, elevation=0, style=primary_button_style(self.tokens))
+
+        def refresh_mode_pills():
+            is_merge = import_mode["merge"]
+            merge_pill.bgcolor = PRIMARY if is_merge else SURFACE_LOW
+            merge_pill.border = border_all(1, PRIMARY if is_merge else BORDER)
+            merge_pill.content = ft.Text(
+                "Merge",
+                size=13,
+                weight=ft.FontWeight.W_600,
+                color=ON_PRIMARY if is_merge else TEXT,
+            )
+            replace_pill.bgcolor = PRIMARY if not is_merge else SURFACE_LOW
+            replace_pill.border = border_all(1, PRIMARY if not is_merge else BORDER)
+            replace_pill.content = ft.Text(
+                "Replace",
+                size=13,
+                weight=ft.FontWeight.W_600,
+                color=ON_PRIMARY if not is_merge else TEXT,
+            )
+            mode_hint.value = (
+                "Keeps the newest copy of each entry and adds new entries/groups."
+                if is_merge
+                else "Replaces your entire local vault (keeps 3 auto backups)."
+            )
+            label_txt = "Merge" if is_merge else "Replace"
+            if hasattr(action_btn, "content"):
+                action_btn.content = label_txt
+            elif hasattr(action_btn, "text"):
+                action_btn.text = label_txt
+            if getattr(dialog, "page", None) is not None:
+                dialog.update()
+
+        def set_merge(value: bool):
+            import_mode["merge"] = value
+            refresh_mode_pills()
+
+        merge_pill.on_click = lambda _e: set_merge(True)
+        replace_pill.on_click = lambda _e: set_merge(False)
+
+        password_field = ft.TextField(
+            label="Import Vault Password",
+            password=True,
+            can_reveal_password=True,
+            bgcolor=SURFACE_LOW,
+            border_color=OUTLINE,
+            focused_border_color=PRIMARY,
+            color=TEXT,
+            dense=True,
+        )
 
         def close_dialog(e=None):
             self.pending_import_path = None
@@ -2667,12 +2736,25 @@ class Dashboard(ft.Container):
                 self.show_snack("Please enter the import vault password.", bgcolor=ERROR)
                 return
             try:
+                is_merge = import_mode["merge"]
                 if self.pending_import_payload is not None:
                     if not self.on_import_vault_payload:
                         raise ValueError("Import payload handler is not configured.")
-                    imported_vault = self.on_import_vault_payload(self.pending_import_payload, password_field.value)
+                    try:
+                        result = self.on_import_vault_payload(self.pending_import_payload, password_field.value, merge=is_merge)
+                    except TypeError:
+                        result = self.on_import_vault_payload(self.pending_import_payload, password_field.value)
                 else:
-                    imported_vault = self.on_import_vault(self.pending_import_path, password_field.value)
+                    try:
+                        result = self.on_import_vault(self.pending_import_path, password_field.value, merge=is_merge)
+                    except TypeError:
+                        result = self.on_import_vault(self.pending_import_path, password_field.value)
+
+                stats = None
+                imported_vault = result
+                if isinstance(result, tuple) and len(result) == 2:
+                    imported_vault, stats = result
+
                 password_field.value = ""
                 self.pending_import_path = None
                 self.pending_import_payload = None
@@ -2683,19 +2765,41 @@ class Dashboard(ft.Container):
                 self.is_dirty = False
                 self.show_settings = False
                 self.refresh()
-                self.show_snack("Vault imported successfully.", bgcolor=SUCCESS)
+                if stats is not None:
+                    self.show_snack(f"Vault merged: {stats.summary()}", bgcolor=SUCCESS)
+                else:
+                    self.show_snack("Vault imported successfully.", bgcolor=SUCCESS)
             except Exception as ex:
                 password_field.value = ""
                 self.show_snack(f"Import Error: {ex}", bgcolor=ERROR)
 
         password_field.on_submit = confirm_import
+        action_btn.on_click = confirm_import
         dialog = ft.AlertDialog(
             modal=True,
-            title=ft.Text("Validate Import Vault"),
-            content=ft.Column([ft.Text("Enter the master password for the selected vault before replacing the current vault."), password_field], tight=True),
-            actions=[ft.TextButton("Cancel", on_click=close_dialog), flet_button("Import", icon=ICONS.UPLOAD, on_click=confirm_import)],
+            scrollable=True,
+            bgcolor=self.tokens.surface,
+            shape=ft.RoundedRectangleBorder(radius=14),
+            title=ft.Text("Import Vault", weight=ft.FontWeight.BOLD, color=TEXT),
+            content=ft.Container(
+                width=300 if self.is_mobile else 340,
+                content=ft.Column(
+                    [
+                        ft.Row([merge_pill, replace_pill], spacing=8),
+                        mode_hint,
+                        password_field,
+                    ],
+                    spacing=10,
+                    tight=True,
+                ),
+            ),
+            actions=[
+                ft.TextButton("Cancel", on_click=close_dialog),
+                action_btn,
+            ],
             actions_alignment=ft.MainAxisAlignment.END,
         )
+        refresh_mode_pills()
         self.show_dialog(dialog)
         password_field.focus()
 

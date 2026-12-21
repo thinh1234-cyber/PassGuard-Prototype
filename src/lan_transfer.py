@@ -54,6 +54,7 @@ class IncomingTransfer:
     sender_ip: str
     payload: bytes
     sha256: str
+    direction: str = "push"  # "push" (incoming vault) or "pull" (outgoing share request)
     received_at: float = field(default_factory=time.monotonic)
     decision_event: threading.Event = field(default_factory=threading.Event)
     accepted: bool = False
@@ -120,6 +121,17 @@ def parse_host_port(raw: str, default_port: int = DEFAULT_TRANSFER_PORT) -> tupl
     return host, port
 
 
+def _subnet_broadcast_targets(local_ip: str) -> list[str]:
+    """Return limited broadcast plus /24 directed broadcast for reliable LAN discovery."""
+    targets = ["255.255.255.255"]
+    parts = (local_ip or "").split(".")
+    if len(parts) == 4 and all(p.isdigit() for p in parts) and not local_ip.startswith("127."):
+        directed = ".".join((*parts[:3], "255"))
+        if directed not in targets:
+            targets.append(directed)
+    return targets
+
+
 def _is_valid_sha256(payload: bytes, expected_hex: str) -> bool:
     actual = hashlib.sha256(payload).hexdigest()
     return hmac.compare_digest(actual.lower(), (expected_hex or "").strip().lower())
@@ -135,8 +147,24 @@ def _make_handler(receiver: "LanTransferReceiver"):
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(raw)
+            try:
+                self.wfile.flush()
+            except OSError:
+                pass
+
+        def _drain_body(self) -> None:
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                return
+            if 0 < length <= 256 * 1024:
+                try:
+                    self.rfile.read(length)
+                except OSError:
+                    pass
 
         def do_GET(self) -> None:  # noqa: N802
             if self.path == "/ping":
@@ -151,6 +179,62 @@ def _make_handler(receiver: "LanTransferReceiver"):
                     },
                 )
                 return
+            if self.path == "/vault":
+                if receiver.is_locked_out():
+                    self._send_json(429, {"error": "Too many wrong PIN attempts. Restart Host mode."})
+                    return
+                provided_pin = (self.headers.get("X-PassGuard-Pin") or "").strip()
+                if not receiver.verify_pin(provided_pin):
+                    remaining = receiver.remaining_attempts()
+                    self._send_json(
+                        401,
+                        {
+                            "error": f"Invalid pairing PIN ({remaining} attempt(s) left)."
+                            if remaining > 0
+                            else "Too many wrong PIN attempts. Restart Host mode."
+                        },
+                    )
+                    return
+                vault_bytes = receiver.read_vault_payload()
+                if not vault_bytes:
+                    self._send_json(404, {"error": "No saved vault.passguard found on host device."})
+                    return
+                if len(vault_bytes) > MAX_PAYLOAD_BYTES:
+                    self._send_json(413, {"error": "Vault payload exceeds 10 MB limit."})
+                    return
+
+                requester_name = (self.headers.get("X-PassGuard-Device") or "Unknown device").strip()[:48]
+                requester_ip = self.client_address[0] if self.client_address else ""
+                sha256_hex = hashlib.sha256(vault_bytes).hexdigest()
+                offer = IncomingTransfer(
+                    transfer_id=secrets.token_hex(8),
+                    sender_name=requester_name,
+                    sender_ip=requester_ip,
+                    payload=vault_bytes,
+                    sha256=sha256_hex,
+                    direction="pull",
+                )
+                receiver.register_offer(offer)
+                decided = offer.decision_event.wait(timeout=APPROVAL_TIMEOUT_SECONDS)
+                if not decided:
+                    receiver.clear_offer(offer.transfer_id)
+                    self._send_json(408, {"error": "Host did not respond in time."})
+                    return
+                if not offer.accepted:
+                    self._send_json(403, {"error": "Pull request declined by host."})
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(vault_bytes)))
+                self.send_header("X-PassGuard-Sha256", sha256_hex)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(vault_bytes)
+                try:
+                    self.wfile.flush()
+                except OSError:
+                    pass
+                return
             self._send_json(404, {"error": "Not found"})
 
         def do_POST(self) -> None:  # noqa: N802
@@ -159,11 +243,13 @@ def _make_handler(receiver: "LanTransferReceiver"):
                 return
 
             if receiver.is_locked_out():
+                self._drain_body()
                 self._send_json(429, {"error": "Too many wrong PIN attempts. Restart Receive mode."})
                 return
 
             provided_pin = (self.headers.get("X-PassGuard-Pin") or "").strip()
             if not receiver.verify_pin(provided_pin):
+                self._drain_body()
                 remaining = receiver.remaining_attempts()
                 self._send_json(
                     401,
@@ -230,6 +316,7 @@ class LanTransferReceiver:
         *,
         on_offer: Callable[[IncomingTransfer], None] | None = None,
         on_status: Callable[[str], None] | None = None,
+        vault_filepath: str | None = None,
         device_name: str | None = None,
         bind_host: str = "0.0.0.0",
         transfer_port: int = DEFAULT_TRANSFER_PORT,
@@ -239,6 +326,7 @@ class LanTransferReceiver:
     ) -> None:
         self.device_id = secrets.token_hex(6)
         self.device_name = (device_name or get_device_name())[:32]
+        self.vault_filepath = vault_filepath
         self.bind_host = bind_host
         self.requested_port = transfer_port
         self.discovery_port = discovery_port
@@ -254,8 +342,20 @@ class LanTransferReceiver:
         self._server: ThreadingHTTPServer | None = None
         self._server_thread: threading.Thread | None = None
         self._broadcast_thread: threading.Thread | None = None
+        self._probe_thread: threading.Thread | None = None
+        self._probe_sock: socket.socket | None = None
         self._pending_offers: dict[str, IncomingTransfer] = {}
         self.port: int = 0
+
+    def read_vault_payload(self) -> bytes:
+        path = self.vault_filepath
+        if not path or not os.path.exists(path):
+            return b""
+        try:
+            with open(path, "rb") as fh:
+                return fh.read()
+        except OSError:
+            return b""
 
     def is_locked_out(self) -> bool:
         with self._lock:
@@ -312,37 +412,80 @@ class LanTransferReceiver:
         if self.enable_broadcast:
             self._broadcast_thread = threading.Thread(target=self._broadcast_loop, daemon=True)
             self._broadcast_thread.start()
+            self._probe_thread = threading.Thread(target=self._probe_reply_loop, daemon=True)
+            self._probe_thread.start()
 
         if self.on_status:
             self.on_status(f"Listening on {self.local_ip}:{self.port}")
+
+    def _beacon_bytes(self) -> bytes:
+        return json.dumps(
+            {
+                "app": APP_TAG,
+                "proto": PROTO_VERSION,
+                "id": self.device_id,
+                "name": self.device_name,
+                "port": self.port,
+                "version": APP_VERSION,
+                "mode": "receive",
+            }
+        ).encode("utf-8")
 
     def _broadcast_loop(self) -> None:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
         try:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
             sock.settimeout(0.5)
-            beacon = json.dumps(
-                {
-                    "app": APP_TAG,
-                    "proto": PROTO_VERSION,
-                    "id": self.device_id,
-                    "name": self.device_name,
-                    "port": self.port,
-                    "version": APP_VERSION,
-                    "mode": "receive",
-                }
-            ).encode("utf-8")
+            beacon = self._beacon_bytes()
+            targets = _subnet_broadcast_targets(self.local_ip)
             while not self._stop_event.is_set():
-                try:
-                    sock.sendto(beacon, ("255.255.255.255", self.discovery_port))
-                except OSError:
-                    pass
+                for target in targets:
+                    try:
+                        sock.sendto(beacon, (target, self.discovery_port))
+                    except OSError:
+                        pass
                 self._stop_event.wait(1.2)
         finally:
             sock.close()
 
+    def _probe_reply_loop(self) -> None:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("", self.discovery_port))
+            sock.settimeout(0.5)
+            self._probe_sock = sock
+            beacon = self._beacon_bytes()
+            while not self._stop_event.is_set():
+                try:
+                    data, addr = sock.recvfrom(1024)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                try:
+                    msg = json.loads(data.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    continue
+                if msg.get("app") == APP_TAG and msg.get("mode") == "probe":
+                    try:
+                        sock.sendto(beacon, addr)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        finally:
+            self._probe_sock = None
+            sock.close()
+
     def stop(self) -> None:
         self._stop_event.set()
+        probe_sock = self._probe_sock
+        if probe_sock is not None:
+            try:
+                probe_sock.close()
+            except OSError:
+                pass
         with self._lock:
             offers = list(self._pending_offers.values())
             self._pending_offers.clear()
@@ -408,8 +551,21 @@ class LanPeerDiscovery:
         sock = self._sock
         if sock is None:
             return
+        probe_payload = json.dumps(
+            {"app": APP_TAG, "proto": PROTO_VERSION, "mode": "probe"}
+        ).encode("utf-8")
+        targets = _subnet_broadcast_targets(get_local_ip())
+        last_probe = 0.0
         try:
             while not self._stop_event.is_set():
+                now = time.monotonic()
+                if now - last_probe >= 2.0:
+                    last_probe = now
+                    for target in targets:
+                        try:
+                            sock.sendto(probe_payload, (target, self.discovery_port))
+                        except OSError:
+                            pass
                 try:
                     data, addr = sock.recvfrom(2048)
                 except socket.timeout:
@@ -459,6 +615,31 @@ class LanPeerDiscovery:
         self._thread = None
 
 
+def ping_receiver(host: str, port: int, *, timeout: float = 4.0) -> dict:
+    """Quick connectivity preflight so blocked ports fail fast instead of hanging 95s."""
+    url = f"http://{host}:{port}/ping"
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return json.loads(raw) if raw else {}
+    except socket.timeout as exc:
+        raise RuntimeError(
+            f"Connection to {host}:{port} timed out. Check Windows Firewall (Private network) or Wi-Fi AP isolation."
+        ) from exc
+    except urllib.error.URLError as exc:
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, socket.timeout) or "timed out" in str(exc).lower():
+            raise RuntimeError(
+                f"Connection to {host}:{port} timed out. Check Windows Firewall (Private network) or Wi-Fi AP isolation."
+            ) from exc
+        if isinstance(reason, ConnectionRefusedError) or "refused" in str(exc).lower():
+            raise RuntimeError(f"{host}:{port} refused the connection. Make sure Receive mode is open.") from exc
+        raise RuntimeError(f"Could not reach {host}:{port} on Wi-Fi ({reason or exc}).") from exc
+    except OSError as exc:
+        raise RuntimeError(f"Could not reach {host}:{port} on Wi-Fi ({exc}).") from exc
+
+
 def send_vault_payload(
     host: str,
     port: int,
@@ -467,6 +648,7 @@ def send_vault_payload(
     *,
     sender_name: str | None = None,
     timeout: float = APPROVAL_TIMEOUT_SECONDS + 5.0,
+    preflight: bool = True,
 ) -> dict:
     """Send an encrypted `vault.passguard` payload to a LAN receiver."""
     clean_pin = (pin or "").strip()
@@ -476,6 +658,9 @@ def send_vault_payload(
         raise ValueError("Vault payload is empty.")
     if len(payload) > MAX_PAYLOAD_BYTES:
         raise ValueError("Vault payload exceeds 10 MB limit.")
+
+    if preflight:
+        ping_receiver(host, port, timeout=4.0)
 
     sha256_hex = hashlib.sha256(payload).hexdigest()
     url = f"http://{host}:{port}/transfer"
@@ -503,4 +688,52 @@ def send_vault_payload(
             detail = body or f"HTTP {exc.code}"
         raise RuntimeError(detail) from exc
     except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
-        raise RuntimeError(f"Could not reach {host}:{port} on Wi-Fi.") from exc
+        raise RuntimeError(f"Transfer to {host}:{port} failed ({exc}).") from exc
+
+
+def pull_vault_payload(
+    host: str,
+    port: int,
+    pin: str,
+    *,
+    requester_name: str | None = None,
+    timeout: float = APPROVAL_TIMEOUT_SECONDS + 5.0,
+    preflight: bool = True,
+) -> bytes:
+    """Pull an encrypted `vault.passguard` payload from a LAN host (zero inbound firewall needed)."""
+    clean_pin = (pin or "").strip()
+    if len(clean_pin) != 6 or not clean_pin.isdigit():
+        raise ValueError("Pairing PIN must be 6 digits.")
+
+    if preflight:
+        ping_receiver(host, port, timeout=4.0)
+
+    url = f"http://{host}:{port}/vault"
+    req = urllib.request.Request(
+        url,
+        method="GET",
+        headers={
+            "X-PassGuard-Pin": clean_pin,
+            "X-PassGuard-Device": (requester_name or get_device_name())[:32],
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            payload = resp.read(MAX_PAYLOAD_BYTES + 1)
+            if not payload:
+                raise RuntimeError("Host returned an empty vault payload.")
+            if len(payload) > MAX_PAYLOAD_BYTES:
+                raise RuntimeError("Vault payload exceeds 10 MB limit.")
+            expected_sha = (resp.headers.get("X-PassGuard-Sha256") or "").strip()
+            if expected_sha and not _is_valid_sha256(payload, expected_sha):
+                raise RuntimeError("Checksum mismatch on received vault. Please try again.")
+            return payload
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        try:
+            detail = json.loads(body).get("error") or body
+        except json.JSONDecodeError:
+            detail = body or f"HTTP {exc.code}"
+        raise RuntimeError(detail) from exc
+    except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+        raise RuntimeError(f"Pull from {host}:{port} failed ({exc}).") from exc

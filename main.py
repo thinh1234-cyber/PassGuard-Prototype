@@ -14,6 +14,7 @@ from src.ui.theme import (
     resolve_effective_mode,
 )
 from src.updater import cleanup_old_executable
+from src.vault_merge import merge_vaults
 
 COLORS = getattr(ft, "Colors", None) or getattr(ft, "colors")
 
@@ -101,16 +102,28 @@ def main(page: ft.Page):
                 current_password[0] = new_password
                 pin_store.clear()
 
-        def on_import_vault(import_path, import_password):
+        def on_import_vault(import_path, import_password, merge=False):
             if not current_password[0]:
                 raise ValueError("Current vault session is locked.")
+            if merge:
+                incoming = storage.validate_import_file(import_path, import_password)
+                merged, stats = merge_vaults(active_vault[0], incoming)
+                storage.save(merged, current_password[0], keep_backups=True)
+                active_vault[0] = merged
+                return merged, stats
             imported_vault = storage.import_vault(import_path, import_password, current_password[0])
             active_vault[0] = imported_vault
             return imported_vault
 
-        def on_import_vault_payload(import_payload, import_password):
+        def on_import_vault_payload(import_payload, import_password, merge=False):
             if not current_password[0]:
                 raise ValueError("Current vault session is locked.")
+            if merge:
+                incoming = storage.validate_import_payload(import_payload, import_password)
+                merged, stats = merge_vaults(active_vault[0], incoming)
+                storage.save(merged, current_password[0], keep_backups=True)
+                active_vault[0] = merged
+                return merged, stats
             imported_vault = storage.import_vault_payload(import_payload, import_password, current_password[0])
             active_vault[0] = imported_vault
             return imported_vault

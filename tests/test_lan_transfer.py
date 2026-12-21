@@ -16,6 +16,7 @@ from src.lan_transfer import (
     LanTransferReceiver,
     generate_pairing_pin,
     parse_host_port,
+    pull_vault_payload,
     send_vault_payload,
 )
 from src.ui.lan_transfer_dialog import open_lan_transfer_dialog
@@ -152,3 +153,90 @@ def test_lan_transfer_dialog_smoke_mobile_and_desktop(tmp_path):
         assert dialog.content.width <= (width - 64 if width < 520 else 380)
         dialog.on_dismiss(None)
         assert shown == []
+
+
+def test_lan_transfer_pull_accept_roundtrip(tmp_path):
+    vault_file = tmp_path / "vault.passguard"
+    sample = b"phone-encrypted-vault-bytes-v2"
+    vault_file.write_bytes(sample)
+    seen_directions: list[str] = []
+    receiver: LanTransferReceiver | None = None
+
+    def on_offer(offer):
+        seen_directions.append(offer.direction)
+        receiver.resolve_offer(offer.transfer_id, accepted=True)
+
+    receiver = LanTransferReceiver(
+        vault_filepath=str(vault_file),
+        bind_host="127.0.0.1",
+        transfer_port=0,
+        enable_broadcast=False,
+        pairing_pin="246810",
+        on_offer=on_offer,
+    )
+    receiver.start()
+    try:
+        pulled = pull_vault_payload("127.0.0.1", receiver.port, "246810", requester_name="PC", timeout=5.0)
+        assert pulled == sample
+        assert seen_directions == ["pull"]
+    finally:
+        receiver.stop()
+
+
+def test_lan_transfer_pull_decline_raises_error(tmp_path):
+    vault_file = tmp_path / "vault.passguard"
+    vault_file.write_bytes(b"encrypted")
+    receiver: LanTransferReceiver | None = None
+
+    def on_offer(offer):
+        receiver.resolve_offer(offer.transfer_id, accepted=False)
+
+    receiver = LanTransferReceiver(
+        vault_filepath=str(vault_file),
+        bind_host="127.0.0.1",
+        transfer_port=0,
+        enable_broadcast=False,
+        pairing_pin="135790",
+        on_offer=on_offer,
+    )
+    receiver.start()
+    try:
+        with pytest.raises(RuntimeError, match="declined"):
+            pull_vault_payload("127.0.0.1", receiver.port, "135790", timeout=5.0)
+    finally:
+        receiver.stop()
+
+
+def test_lan_transfer_pull_wrong_pin_rejected(tmp_path):
+    vault_file = tmp_path / "vault.passguard"
+    vault_file.write_bytes(b"encrypted")
+    receiver = LanTransferReceiver(
+        vault_filepath=str(vault_file),
+        bind_host="127.0.0.1",
+        transfer_port=0,
+        enable_broadcast=False,
+        pairing_pin="999888",
+    )
+    receiver.start()
+    try:
+        with pytest.raises(RuntimeError, match="Invalid pairing PIN"):
+            pull_vault_payload("127.0.0.1", receiver.port, "000111", timeout=5.0)
+    finally:
+        receiver.stop()
+
+
+def test_lan_transfer_pull_missing_vault_returns_404(tmp_path):
+    missing_file = tmp_path / "missing.passguard"
+    receiver = LanTransferReceiver(
+        vault_filepath=str(missing_file),
+        bind_host="127.0.0.1",
+        transfer_port=0,
+        enable_broadcast=False,
+        pairing_pin="555666",
+    )
+    receiver.start()
+    try:
+        with pytest.raises(RuntimeError, match="No saved vault"):
+            pull_vault_payload("127.0.0.1", receiver.port, "555666", timeout=5.0)
+    finally:
+        receiver.stop()

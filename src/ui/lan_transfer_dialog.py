@@ -16,6 +16,7 @@ from src.lan_transfer import (
     LanTransferReceiver,
     get_device_name,
     parse_host_port,
+    pull_vault_payload,
     send_vault_payload,
 )
 from src.ui.theme import (
@@ -40,6 +41,19 @@ def _safe_update(control: ft.Control) -> None:
             control.update()
     except Exception:
         pass
+
+
+def _run_on_ui(page: ft.Page, fn: Callable[[], None]) -> None:
+    """Marshal background-thread UI updates onto Flet's session event loop."""
+    if hasattr(page, "run_task"):
+        async def _dispatch() -> None:
+            fn()
+        try:
+            page.run_task(_dispatch)
+            return
+        except Exception:
+            pass
+    fn()
 
 
 def _dialog_width(page: ft.Page) -> tuple[int, bool]:
@@ -92,6 +106,7 @@ def open_lan_transfer_dialog(
     host_field = ft.TextField(
         label="Receiver IP:Port",
         hint_text=f"e.g. 192.168.1.10:{DEFAULT_TRANSFER_PORT}",
+        width=content_width,
         bgcolor=tokens.surface,
         border_color=tokens.outline,
         focused_border_color=tokens.accent,
@@ -105,6 +120,7 @@ def open_lan_transfer_dialog(
     pin_field = ft.TextField(
         label="6-digit pairing PIN",
         hint_text="Shown on receiver",
+        width=content_width,
         max_length=6,
         keyboard_type=ft.KeyboardType.NUMBER,
         bgcolor=tokens.surface,
@@ -132,10 +148,15 @@ def open_lan_transfer_dialog(
         text_align=ft.TextAlign.CENTER,
     )
     send_btn = flet_button(
-        "Send encrypted vault",
+        "Send",
         icon=icon_or("SEND_ROUNDED", ICONS.UPLOAD),
         elevation=0,
         style=primary_button_style(tokens),
+    )
+    pull_btn = ft.OutlinedButton(
+        content="Pull",
+        icon=icon_or("DOWNLOAD_ROUNDED", ICONS.DOWNLOAD),
+        style=outlined_button_style(tokens, accent=True),
     )
 
     receive_pill = ft.Container(
@@ -177,6 +198,8 @@ def open_lan_transfer_dialog(
         close_dialog(dialog)
 
     def render_incoming(offer: IncomingTransfer) -> None:
+        is_pull = offer.direction == "pull"
+
         def resolve(accepted: bool) -> None:
             receiver = state.get("receiver")
             if not isinstance(receiver, LanTransferReceiver):
@@ -184,12 +207,33 @@ def open_lan_transfer_dialog(
             resolved = receiver.resolve_offer(offer.transfer_id, accepted)
             incoming_holder.visible = False
             state["pending_offer"] = None
+            if is_pull:
+                if accepted:
+                    if on_notify:
+                        on_notify("Encrypted vault shared over Wi-Fi.", True)
+                    set_status("Shared! Still hosting if needed.")
+                else:
+                    set_status("Pull request declined. Still hosting...")
+                _safe_update(dialog)
+                return
             if accepted and resolved is not None:
                 handle_close()
                 on_payload_received(resolved.payload)
             else:
-                set_status("Transfer declined. Still listening...")
+                set_status("Transfer declined. Still hosting...")
                 _safe_update(dialog)
+
+        heading = (
+            f"{offer.sender_name} wants your vault"
+            if is_pull
+            else f"Incoming from {offer.sender_name}"
+        )
+        detail = (
+            f"{offer.sender_ip} · pull {_format_bytes(len(offer.payload))} encrypted"
+            if is_pull
+            else f"{offer.sender_ip} · {_format_bytes(len(offer.payload))} encrypted"
+        )
+        accept_label = "Allow" if is_pull else "Accept"
 
         incoming_holder.content = ft.Container(
             bgcolor=tokens.surface_raised,
@@ -198,17 +242,8 @@ def open_lan_transfer_dialog(
             padding=padding_symmetric(horizontal=12, vertical=10),
             content=ft.Column(
                 [
-                    ft.Text(
-                        f"Incoming from {offer.sender_name}",
-                        size=13,
-                        weight=ft.FontWeight.W_600,
-                        color=tokens.text,
-                    ),
-                    ft.Text(
-                        f"{offer.sender_ip} · {_format_bytes(len(offer.payload))} encrypted",
-                        size=11,
-                        color=tokens.muted,
-                    ),
+                    ft.Text(heading, size=13, weight=ft.FontWeight.W_600, color=tokens.text),
+                    ft.Text(detail, size=11, color=tokens.muted),
                     ft.Row(
                         [
                             ft.OutlinedButton(
@@ -217,7 +252,7 @@ def open_lan_transfer_dialog(
                                 on_click=lambda _e: resolve(False),
                             ),
                             flet_button(
-                                "Accept",
+                                accept_label,
                                 elevation=0,
                                 style=primary_button_style(tokens),
                                 on_click=lambda _e: resolve(True),
@@ -232,25 +267,30 @@ def open_lan_transfer_dialog(
             ),
         )
         incoming_holder.visible = True
-        set_status("Approve to validate with your Master Password.")
+        set_status(
+            "Tap Allow to send your encrypted vault."
+            if is_pull
+            else "Approve to validate with your Master Password."
+        )
 
     def start_receive() -> None:
         stop_services()
         incoming_holder.visible = False
         receiver = LanTransferReceiver(
-            on_offer=lambda offer: None if state["closed"] else render_incoming(offer),
+            vault_filepath=vault_filepath,
+            on_offer=lambda offer: None if state["closed"] else _run_on_ui(page, lambda o=offer: render_incoming(o)),
         )
         state["receiver"] = receiver
         try:
             receiver.start()
         except OSError as exc:
             pin_display.value = "---  ---"
-            endpoint_text.value = "Could not start receiver"
+            endpoint_text.value = "Could not start host"
             set_status(f"Error: {exc}", is_error=True)
             return
         pin_display.value = _format_pin(receiver.pin)
         endpoint_text.value = f"{receiver.local_ip}:{receiver.port} · {receiver.device_name}"
-        set_status("Waiting for a sender on the same Wi-Fi...")
+        set_status("Ready — other device can Send or Pull using this PIN.")
 
     def render_peers(peers: list[LanPeer]) -> None:
         if state["closed"] or state["mode"] != "send":
@@ -258,6 +298,7 @@ def open_lan_transfer_dialog(
         if not peers:
             peers_column.controls = [
                 ft.Container(
+                    width=content_width,
                     padding=padding_symmetric(horizontal=10, vertical=10),
                     border_radius=10,
                     bgcolor=tokens.surface_raised,
@@ -312,7 +353,9 @@ def open_lan_transfer_dialog(
 
     def start_send() -> None:
         stop_services()
-        discovery = LanPeerDiscovery(on_peers_changed=render_peers)
+        discovery = LanPeerDiscovery(
+            on_peers_changed=lambda peers: None if state["closed"] else _run_on_ui(page, lambda ps=peers: render_peers(ps)),
+        )
         state["discovery"] = discovery
         try:
             discovery.start()
@@ -348,6 +391,7 @@ def open_lan_transfer_dialog(
 
         state["sending"] = True
         send_btn.disabled = True
+        pull_btn.disabled = True
         set_status(f"Sending to {host}:{port} — waiting for approval...")
 
         def worker() -> None:
@@ -359,21 +403,80 @@ def open_lan_transfer_dialog(
                     payload,
                     sender_name=get_device_name(),
                 )
-                if not state["closed"]:
+                def _on_success() -> None:
+                    if state["closed"]:
+                        return
                     state["sending"] = False
                     send_btn.disabled = False
+                    pull_btn.disabled = False
                     if on_notify:
                         on_notify("Encrypted vault sent over Wi-Fi.", True)
                     handle_close()
+                _run_on_ui(page, _on_success)
             except Exception as exc:
-                if not state["closed"]:
+                err_msg = str(exc)
+                def _on_error() -> None:
+                    if state["closed"]:
+                        return
                     state["sending"] = False
                     send_btn.disabled = False
-                    set_status(str(exc), is_error=True)
+                    pull_btn.disabled = False
+                    set_status(err_msg, is_error=True)
+                _run_on_ui(page, _on_error)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def handle_pull_click(_e=None) -> None:
+        if state["sending"]:
+            return
+        try:
+            host, port = parse_host_port(host_field.value or "")
+        except ValueError as exc:
+            set_status(str(exc), is_error=True)
+            return
+
+        pin = (pin_field.value or "").strip()
+        if len(pin) != 6 or not pin.isdigit():
+            set_status("Enter the 6-digit pairing PIN shown on host.", is_error=True)
+            return
+
+        state["sending"] = True
+        send_btn.disabled = True
+        pull_btn.disabled = True
+        set_status(f"Requesting vault from {host}:{port} — tap Allow on host...")
+
+        def worker() -> None:
+            try:
+                received_payload = pull_vault_payload(
+                    host,
+                    port,
+                    pin,
+                    requester_name=get_device_name(),
+                )
+                def _on_success() -> None:
+                    if state["closed"]:
+                        return
+                    state["sending"] = False
+                    send_btn.disabled = False
+                    pull_btn.disabled = False
+                    handle_close()
+                    on_payload_received(received_payload)
+                _run_on_ui(page, _on_success)
+            except Exception as exc:
+                err_msg = str(exc)
+                def _on_error() -> None:
+                    if state["closed"]:
+                        return
+                    state["sending"] = False
+                    send_btn.disabled = False
+                    pull_btn.disabled = False
+                    set_status(err_msg, is_error=True)
+                _run_on_ui(page, _on_error)
 
         threading.Thread(target=worker, daemon=True).start()
 
     send_btn.on_click = handle_send_click
+    pull_btn.on_click = handle_pull_click
 
     def switch_mode(mode: str) -> None:
         state["mode"] = mode
@@ -384,7 +487,7 @@ def open_lan_transfer_dialog(
         receive_pill.bgcolor = tokens.accent if is_receive else tokens.surface_raised
         receive_pill.border = border_all(1, tokens.accent if is_receive else tokens.divider)
         receive_pill.content = ft.Text(
-            "Receive",
+            "Host",
             size=13,
             weight=ft.FontWeight.W_600,
             color="#FFFFFF" if is_receive else tokens.text,
@@ -393,7 +496,7 @@ def open_lan_transfer_dialog(
         send_pill.bgcolor = tokens.accent if not is_receive else tokens.surface_raised
         send_pill.border = border_all(1, tokens.accent if not is_receive else tokens.divider)
         send_pill.content = ft.Text(
-            "Send",
+            "Connect",
             size=13,
             weight=ft.FontWeight.W_600,
             color="#FFFFFF" if not is_receive else tokens.text,
@@ -429,11 +532,11 @@ def open_lan_transfer_dialog(
     ]
 
     send_body.controls = [
-        ft.Text("Nearby receivers", size=12, weight=ft.FontWeight.W_600, color=tokens.muted),
+        ft.Text("Nearby hosts", size=12, weight=ft.FontWeight.W_600, color=tokens.muted),
         peers_column,
         host_field,
         pin_field,
-        ft.Row([send_btn], alignment=ft.MainAxisAlignment.END),
+        ft.Row([pull_btn, send_btn], spacing=8, alignment=ft.MainAxisAlignment.END),
     ]
 
     dialog = ft.AlertDialog(
