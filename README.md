@@ -98,32 +98,6 @@ To support in-place Android upgrades without signature conflicts, configure thes
 - When unlocked, plaintext credentials exist temporarily in memory/UI/clipboard for display and copy (with idle auto-lock and clipboard auto-clear when supported).
 - Never commit local vaults, backups, or signing keys (`*.passguard`, `*.passguard.bak*`, `settings.json`, `*.jks`, `release/` are gitignored).
 
-## Project Structure
-
-```text
-.
-├── main.py                  # App entry point & deep-link routing
-├── build.ps1                # Local Windows EXE / Android APK build script
-├── pyproject.toml           # Project metadata & version
-├── .github/workflows/       # Release, Android build, and GitHub Pages CI
-├── assets/                  # App icon, glyphs, and brand SVGs
-├── site/                    # Bilingual (EN/VI) GitHub Pages website
-├── src/
-│   ├── crypto.py            # Argon2id + AES-256-GCM encryption & legacy loaders
-│   ├── storage.py           # Atomic saves, rotating backups & healing mode
-│   ├── lan_transfer.py      # LAN discovery, HTTP Push/Pull & QR SVG generator
-│   ├── vault_merge.py       # Non-destructive merge & tombstone resolution
-│   ├── pin_store.py         # Local quick-unlock PIN storage
-│   ├── platform_icons.py    # Brand & Vietnamese service icon resolver
-│   ├── models.py            # Pydantic vault/entry/group schemas
-│   ├── passwords.py         # Offline password generator & strength rules
-│   ├── settings_store.py    # Theme, preferences & recent LAN host
-│   ├── update_checker.py    # GitHub Releases version check
-│   ├── updater.py           # Download, SHA-256 verify & platform install
-│   └── ui/                  # Flet views, dialogs & theme tokens
-└── tests/                   # Pytest unit & integration suite
-```
-
 ---
 
 <div align="center">
