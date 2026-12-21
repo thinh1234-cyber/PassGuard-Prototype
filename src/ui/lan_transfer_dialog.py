@@ -14,8 +14,11 @@ from src.lan_transfer import (
     LanPeer,
     LanPeerDiscovery,
     LanTransferReceiver,
+    build_pairing_uri,
     get_device_name,
+    pairing_qr_svg_bytes,
     parse_host_port,
+    parse_pairing_uri,
     pull_vault_payload,
     send_vault_payload,
 )
@@ -81,18 +84,21 @@ def open_lan_transfer_dialog(
     *,
     vault_filepath: str,
     tokens: ThemeTokens = LIGHT_TOKENS,
+    initial_mode: str | None = None,
     on_payload_received: Callable[[bytes], None],
     show_dialog: Callable[[ft.AlertDialog], None],
     close_dialog: Callable[[ft.AlertDialog], None],
     on_notify: Callable[[str, bool], None] | None = None,
 ) -> None:
-    """Open the LAN Wi-Fi Send / Receive dialog."""
+    """Open the unified LAN Wi-Fi transfer dialog (smart default: Host on mobile, Connect on PC)."""
     content_width, is_compact = _dialog_width(page)
+    start_mode = initial_mode if initial_mode in ("receive", "send") else ("receive" if is_compact else "send")
     state: dict[str, object] = {
-        "mode": "receive",
+        "mode": start_mode,
         "receiver": None,
         "discovery": None,
         "pending_offer": None,
+        "pairing_uri": "",
         "sending": False,
         "closed": False,
     }
@@ -135,15 +141,23 @@ def open_lan_transfer_dialog(
     )
 
     pin_display = ft.Text(
-        "---  ---",
-        size=28,
+        "PIN: ---  ---",
+        size=15,
         weight=ft.FontWeight.BOLD,
-        color=tokens.accent,
+        color=tokens.text,
         text_align=ft.TextAlign.CENTER,
+    )
+    qr_holder = ft.Container(
+        bgcolor="#FFFFFF",
+        border_radius=12,
+        padding=8,
+        alignment=alignment_center(),
+        width=168,
+        height=168,
     )
     endpoint_text = ft.Text(
         "Starting...",
-        size=12,
+        size=11,
         color=tokens.muted,
         text_align=ft.TextAlign.CENTER,
     )
@@ -159,20 +173,24 @@ def open_lan_transfer_dialog(
         style=outlined_button_style(tokens, accent=True),
     )
 
-    receive_pill = ft.Container(
-        expand=True,
-        padding=padding_symmetric(horizontal=12, vertical=8),
-        border_radius=10,
-        alignment=alignment_center(),
-        ink=True,
+    switch_role_btn = ft.TextButton(
+        "Switch role",
+        style=ghost_button_style(tokens, color=tokens.accent),
     )
-    send_pill = ft.Container(
-        expand=True,
-        padding=padding_symmetric(horizontal=12, vertical=8),
-        border_radius=10,
-        alignment=alignment_center(),
-        ink=True,
-    )
+
+    def handle_host_field_change(e) -> None:
+        raw = getattr(e.control, "value", "") or ""
+        parsed = parse_pairing_uri(raw)
+        if parsed is None:
+            return
+        host, port, pin, name = parsed
+        host_field.value = f"{host}:{port}"
+        if pin:
+            pin_field.value = pin
+        label = f"{name} ({host}:{port})" if name else f"{host}:{port}"
+        set_status(f"Pairing link loaded: {label}")
+
+    host_field.on_change = handle_host_field_change
 
     def stop_services() -> None:
         receiver = state.get("receiver")
@@ -284,13 +302,33 @@ def open_lan_transfer_dialog(
         try:
             receiver.start()
         except OSError as exc:
-            pin_display.value = "---  ---"
+            pin_display.value = "PIN: ---  ---"
             endpoint_text.value = "Could not start host"
+            qr_holder.content = None
+            state["pairing_uri"] = ""
             set_status(f"Error: {exc}", is_error=True)
             return
-        pin_display.value = _format_pin(receiver.pin)
+        pairing_uri = build_pairing_uri(
+            receiver.local_ip,
+            receiver.port,
+            receiver.pin,
+            receiver.device_name,
+        )
+        state["pairing_uri"] = pairing_uri
+        try:
+            qr_holder.content = ft.Image(
+                src=pairing_qr_svg_bytes(pairing_uri, scale=5),
+                width=152,
+                height=152,
+                fit=getattr(ft.BoxFit, "CONTAIN", None),
+            )
+            qr_holder.visible = True
+        except Exception:
+            qr_holder.content = None
+            qr_holder.visible = False
+        pin_display.value = f"PIN: {_format_pin(receiver.pin)}"
         endpoint_text.value = f"{receiver.local_ip}:{receiver.port} · {receiver.device_name}"
-        set_status("Ready — other device can Send or Pull using this PIN.")
+        set_status("Ready — other device can Pull or Send.")
 
     def render_peers(peers: list[LanPeer]) -> None:
         if state["closed"] or state["mode"] != "send":
@@ -484,46 +522,51 @@ def open_lan_transfer_dialog(
         receive_body.visible = is_receive
         send_body.visible = not is_receive
 
-        receive_pill.bgcolor = tokens.accent if is_receive else tokens.surface_raised
-        receive_pill.border = border_all(1, tokens.accent if is_receive else tokens.divider)
-        receive_pill.content = ft.Text(
-            "Host",
-            size=13,
-            weight=ft.FontWeight.W_600,
-            color="#FFFFFF" if is_receive else tokens.text,
-        )
-
-        send_pill.bgcolor = tokens.accent if not is_receive else tokens.surface_raised
-        send_pill.border = border_all(1, tokens.accent if not is_receive else tokens.divider)
-        send_pill.content = ft.Text(
-            "Connect",
-            size=13,
-            weight=ft.FontWeight.W_600,
-            color="#FFFFFF" if not is_receive else tokens.text,
-        )
+        next_label = "Switch to Connect" if is_receive else "Switch to Host"
+        if hasattr(switch_role_btn, "content"):
+            switch_role_btn.content = next_label
+        elif hasattr(switch_role_btn, "text"):
+            switch_role_btn.text = next_label
 
         if is_receive:
             start_receive()
         else:
             start_send()
 
-    receive_pill.on_click = lambda _e: switch_mode("receive")
-    send_pill.on_click = lambda _e: switch_mode("send")
+    switch_role_btn.on_click = lambda _e: switch_mode("send" if state["mode"] == "receive" else "receive")
+
+    def copy_pairing_uri(_e=None) -> None:
+        uri = str(state.get("pairing_uri") or "")
+        if not uri:
+            return
+        try:
+            if hasattr(page, "set_clipboard"):
+                page.set_clipboard(uri)
+                set_status("Pairing link copied.")
+        except Exception:
+            set_status("Could not copy pairing link.", is_error=True)
 
     receive_body.controls = [
         ft.Container(
+            width=content_width,
             bgcolor=tokens.surface_raised,
             border=border_all(1, tokens.divider),
             border_radius=12,
-            padding=padding_symmetric(horizontal=14, vertical=16),
+            padding=padding_symmetric(horizontal=14, vertical=14),
             alignment=alignment_center(),
             content=ft.Column(
                 [
-                    ft.Text("Pairing PIN", size=11, color=tokens.muted, weight=ft.FontWeight.W_600),
+                    qr_holder,
                     pin_display,
                     endpoint_text,
+                    ft.TextButton(
+                        "Copy pairing link",
+                        icon=icon_or("CONTENT_COPY_ROUNDED", ICONS.COPY),
+                        style=ghost_button_style(tokens, color=tokens.accent),
+                        on_click=copy_pairing_uri,
+                    ),
                 ],
-                spacing=4,
+                spacing=6,
                 horizontal_alignment=ft.CrossAxisAlignment.CENTER,
                 tight=True,
             ),
@@ -567,7 +610,6 @@ def open_lan_transfer_dialog(
             width=content_width,
             content=ft.Column(
                 [
-                    ft.Row([receive_pill, send_pill], spacing=8),
                     receive_body,
                     send_body,
                     status_text,
@@ -577,13 +619,15 @@ def open_lan_transfer_dialog(
             ),
         ),
         actions=[
+            switch_role_btn,
             ft.TextButton(
                 "Close",
                 style=ghost_button_style(tokens, color=tokens.muted),
                 on_click=handle_close,
             ),
         ],
+        actions_alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
     )
 
     show_dialog(dialog)
-    switch_mode("receive")
+    switch_mode(start_mode)

@@ -2648,6 +2648,7 @@ class Dashboard(ft.Container):
             self.page,
             vault_filepath=self.vault_filepath,
             tokens=self.tokens,
+            initial_mode="receive" if self.is_mobile else "send",
             on_payload_received=handle_received_payload,
             show_dialog=self.show_dialog,
             close_dialog=self.close_dialog,

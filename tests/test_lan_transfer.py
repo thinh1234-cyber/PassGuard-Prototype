@@ -14,8 +14,11 @@ from src.lan_transfer import (
     DEFAULT_TRANSFER_PORT,
     MAX_PIN_ATTEMPTS,
     LanTransferReceiver,
+    build_pairing_uri,
     generate_pairing_pin,
+    pairing_qr_svg_bytes,
     parse_host_port,
+    parse_pairing_uri,
     pull_vault_payload,
     send_vault_payload,
 )
@@ -240,3 +243,20 @@ def test_lan_transfer_pull_missing_vault_returns_404(tmp_path):
             pull_vault_payload("127.0.0.1", receiver.port, "555666", timeout=5.0)
     finally:
         receiver.stop()
+
+
+def test_pairing_uri_roundtrip_and_invalid():
+    uri = build_pairing_uri("192.168.2.8", 53319, "482910", "Kyle Phone")
+    assert uri.startswith("passguard://lan?")
+    assert parse_pairing_uri(uri) == ("192.168.2.8", 53319, "482910", "Kyle Phone")
+    assert parse_pairing_uri("192.168.2.8:53319") is None
+    assert parse_pairing_uri("passguard://lan?h=&p=53319") is None
+    assert parse_pairing_uri("passguard://lan?h=192.168.2.8&p=99999") is None
+
+
+def test_pairing_qr_svg_bytes_returns_valid_svg():
+    uri = build_pairing_uri("192.168.2.8", 53319, "123456", "Pixel")
+    svg_bytes = pairing_qr_svg_bytes(uri)
+    assert isinstance(svg_bytes, bytes)
+    assert b"<svg" in svg_bytes
+    assert b"</svg>" in svg_bytes

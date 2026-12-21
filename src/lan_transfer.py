@@ -20,6 +20,7 @@ import socket
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -97,6 +98,48 @@ def get_local_ip() -> str:
 def generate_pairing_pin() -> str:
     """Generate a random 6-digit pairing PIN string."""
     return f"{secrets.randbelow(1_000_000):06d}"
+
+
+def build_pairing_uri(host: str, port: int, pin: str, name: str = "") -> str:
+    """Build a compact offline pairing URI for QR codes and copy/paste."""
+    params = {"h": host.strip(), "p": str(int(port)), "pin": pin.strip()}
+    clean_name = (name or "").strip()[:32]
+    if clean_name:
+        params["n"] = clean_name
+    return f"passguard://lan?{urllib.parse.urlencode(params)}"
+
+
+def parse_pairing_uri(raw: str) -> tuple[str, int, str, str] | None:
+    """Parse a `passguard://lan?...` pairing URI into (host, port, pin, name), or None."""
+    text = (raw or "").strip()
+    if not text.lower().startswith("passguard://lan"):
+        return None
+    parsed = urllib.parse.urlparse(text)
+    qs = urllib.parse.parse_qs(parsed.query)
+    host = (qs.get("h") or [""])[0].strip()
+    port_raw = (qs.get("p") or [str(DEFAULT_TRANSFER_PORT)])[0].strip()
+    pin = (qs.get("pin") or [""])[0].strip()
+    name = (qs.get("n") or [""])[0].strip()[:32]
+    if not host:
+        return None
+    try:
+        port = int(port_raw)
+    except ValueError:
+        return None
+    if not (1 <= port <= 65535):
+        return None
+    return host, port, pin, name
+
+
+def pairing_qr_svg_bytes(uri: str, *, dark: str = "#0F172A", light: str = "#FFFFFF", scale: int = 5) -> bytes:
+    """Generate crisp SVG QR code bytes using pure-Python segno (for Flet 1.0 ft.Image)."""
+    import io
+    import segno
+
+    qr = segno.make(uri, error="m")
+    buf = io.BytesIO()
+    qr.save(buf, kind="svg", scale=scale, border=2, dark=dark, light=light)
+    return buf.getvalue()
 
 
 def parse_host_port(raw: str, default_port: int = DEFAULT_TRANSFER_PORT) -> tuple[str, int]:
