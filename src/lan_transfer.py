@@ -628,6 +628,16 @@ class LanPeerDiscovery:
         ).encode("utf-8")
         targets = _subnet_broadcast_targets(get_local_ip())
         last_probe = 0.0
+        last_snapshot: tuple | None = None
+
+        def _emit_if_changed(peers: list[LanPeer]) -> None:
+            nonlocal last_snapshot
+            snapshot = tuple((p.device_id, p.name, p.host, p.port, p.version) for p in peers)
+            if snapshot != last_snapshot:
+                last_snapshot = snapshot
+                if self.on_peers_changed:
+                    self.on_peers_changed(peers)
+
         try:
             while not self._stop_event.is_set():
                 now = time.monotonic()
@@ -641,9 +651,7 @@ class LanPeerDiscovery:
                 try:
                     data, addr = sock.recvfrom(2048)
                 except socket.timeout:
-                    peers = self.list_peers()
-                    if self.on_peers_changed:
-                        self.on_peers_changed(peers)
+                    _emit_if_changed(self.list_peers())
                     continue
                 except OSError:
                     break
@@ -672,8 +680,7 @@ class LanPeerDiscovery:
                 )
                 with self._lock:
                     self._peers[device_id] = peer
-                if self.on_peers_changed:
-                    self.on_peers_changed(self.list_peers())
+                _emit_if_changed(self.list_peers())
         finally:
             try:
                 sock.close()

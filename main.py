@@ -3,6 +3,7 @@ import threading
 
 import flet as ft
 
+from src.lan_transfer import parse_pairing_uri
 from src.pin_store import PinStore
 from src.settings_store import AppSettings, SettingsStore
 from src.storage import VaultStorage
@@ -27,6 +28,25 @@ def run_flet(target, **kwargs):
 
 def is_android_page(page: ft.Page) -> bool:
     return "android" in str(getattr(page, "platform", "")).lower()
+
+
+def _extract_lan_pairing_uri(route_value: str) -> str | None:
+    """Normalize a full or Flet-stripped LAN pairing route and validate it."""
+    text = (route_value or "").strip() if isinstance(route_value, str) else str(route_value or "").strip()
+    if not text:
+        return None
+    lower = text.lower()
+    if lower.startswith("passguard://lan"):
+        candidate = text
+    elif lower.startswith(("/lan?", "/lan/?")):
+        candidate = f"passguard://lan?{text.split('?', 1)[1]}"
+    elif text.startswith("/?"):
+        candidate = f"passguard://lan?{text.split('?', 1)[1]}"
+    else:
+        return None
+    if parse_pairing_uri(candidate) is None:
+        return None
+    return candidate
 
 
 def main(page: ft.Page):
@@ -67,8 +87,28 @@ def main(page: ft.Page):
     _apply_page_theme()
 
     current_password = [None]
+    pending_lan_uri = [None]
+    active_dashboard = [None]
+
+    def handle_route_change(event=None):
+        route_val = getattr(event, "route", None) if event is not None else None
+        if not route_val:
+            route_val = getattr(page, "route", "") or ""
+        uri = _extract_lan_pairing_uri(route_val)
+        if not uri:
+            return
+        dash = active_dashboard[0]
+        if dash is not None and current_password[0]:
+            open_fn = getattr(dash, "open_lan_transfer", None)
+            if callable(open_fn):
+                open_fn(initial_uri=uri)
+        else:
+            pending_lan_uri[0] = uri
+
+    page.on_route_change = handle_route_change
 
     def show_login():
+        active_dashboard[0] = None
         _apply_page_theme()
         tokens = get_tokens(_effective_mode(), app_settings.accent)
 
@@ -102,31 +142,49 @@ def main(page: ft.Page):
                 current_password[0] = new_password
                 pin_store.clear()
 
-        def on_import_vault(import_path, import_password, merge=False):
+        def on_import_vault(import_path, import_password, merge=False, use_current_password=False):
             if not current_password[0]:
                 raise ValueError("Current vault session is locked.")
+            effective_password = current_password[0] if use_current_password else import_password
             if merge:
-                incoming = storage.validate_import_file(import_path, import_password)
+                incoming = storage.validate_import_file(import_path, effective_password)
                 merged, stats = merge_vaults(active_vault[0], incoming)
                 storage.save(merged, current_password[0], keep_backups=True)
                 active_vault[0] = merged
                 return merged, stats
-            imported_vault = storage.import_vault(import_path, import_password, current_password[0])
+            imported_vault = storage.import_vault(import_path, effective_password, current_password[0])
             active_vault[0] = imported_vault
             return imported_vault
 
-        def on_import_vault_payload(import_payload, import_password, merge=False):
+        def on_import_vault_payload(import_payload, import_password, merge=False, use_current_password=False):
             if not current_password[0]:
                 raise ValueError("Current vault session is locked.")
+            effective_password = current_password[0] if use_current_password else import_password
             if merge:
-                incoming = storage.validate_import_payload(import_payload, import_password)
+                incoming = storage.validate_import_payload(import_payload, effective_password)
                 merged, stats = merge_vaults(active_vault[0], incoming)
                 storage.save(merged, current_password[0], keep_backups=True)
                 active_vault[0] = merged
                 return merged, stats
-            imported_vault = storage.import_vault_payload(import_payload, import_password, current_password[0])
+            imported_vault = storage.import_vault_payload(import_payload, effective_password, current_password[0])
             active_vault[0] = imported_vault
             return imported_vault
+
+        def try_auto_decrypt_import(import_path=None, import_payload=None):
+            pw = current_password[0]
+            if not pw:
+                return None
+            try:
+                if import_payload is not None:
+                    incoming = storage.validate_import_payload(import_payload, pw)
+                elif import_path:
+                    incoming = storage.validate_import_file(import_path, pw)
+                else:
+                    return None
+                _, stats = merge_vaults(active_vault[0], incoming)
+                return incoming, stats
+            except Exception:
+                return None
 
         def on_verify_backups():
             if not current_password[0]:
@@ -171,6 +229,14 @@ def main(page: ft.Page):
             except Exception:
                 pass
 
+        def remember_lan_host(host: str, name: str = ""):
+            app_settings.last_lan_host = (host or "").strip()[:64] if isinstance(host, str) else ""
+            app_settings.last_lan_name = (name or "").strip()[:32] if isinstance(name, str) else ""
+            try:
+                settings_store.save(app_settings)
+            except Exception:
+                pass
+
         dashboard = Dashboard(
             vault,
             storage.filepath,
@@ -192,10 +258,23 @@ def main(page: ft.Page):
             pin_store=pin_store,
             on_save_pin=on_save_pin,
             on_remove_pin=on_remove_pin,
+            initial_last_lan_host=app_settings.last_lan_host,
+            initial_last_lan_name=app_settings.last_lan_name,
+            on_remember_lan_host=remember_lan_host,
+            on_try_auto_decrypt_import=try_auto_decrypt_import,
         )
+        active_dashboard[0] = dashboard
         page.add(dashboard)
 
+        if pending_lan_uri[0]:
+            uri = pending_lan_uri[0]
+            pending_lan_uri[0] = None
+            open_fn = getattr(dashboard, "open_lan_transfer", None)
+            if callable(open_fn):
+                open_fn(initial_uri=uri)
+
     show_login()
+    handle_route_change()
 
 
 if __name__ == "__main__":

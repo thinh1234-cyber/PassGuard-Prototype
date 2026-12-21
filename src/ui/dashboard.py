@@ -182,6 +182,10 @@ class Dashboard(ft.Container):
         pin_store=None,
         on_save_pin=None,
         on_remove_pin=None,
+        initial_last_lan_host: str = "",
+        initial_last_lan_name: str = "",
+        on_remember_lan_host=None,
+        on_try_auto_decrypt_import=None,
     ):
         self.ui_theme_mode = normalize_theme_mode(initial_theme_mode or initial_theme)
         self.ui_accent = normalize_accent(initial_accent)
@@ -191,6 +195,10 @@ class Dashboard(ft.Container):
         self.pin_store = pin_store
         self.on_save_pin = on_save_pin
         self.on_remove_pin = on_remove_pin
+        self.last_lan_host = initial_last_lan_host or ""
+        self.last_lan_name = initial_last_lan_name or ""
+        self.on_remember_lan_host = on_remember_lan_host
+        self.on_try_auto_decrypt_import = on_try_auto_decrypt_import
         self.tokens = get_tokens(self.ui_theme, self.ui_accent)
         apply_palette(self.ui_theme, self.ui_accent)
         super().__init__(expand=True, bgcolor=BG)
@@ -1313,6 +1321,7 @@ class Dashboard(ft.Container):
                     ft.Container(height=6),
                     self._build_sidebar_groups_section(),
                     ft.Divider(color=BORDER, height=1),
+                    self.text_button("Wi-Fi Sync", icon_or("WIFI_ROUNDED", ICONS.UPLOAD), self.open_lan_transfer),
                     self.text_button("Settings", ICONS.SETTINGS, self.open_settings, selected=self.show_settings),
                     self.text_button("Lock Vault", ICONS.LOCK, self.request_lock),
                     self.text_button("Shutdown", icon_or("POWER_SETTINGS_NEW", icon_or("POWER", ICONS.CLOSE)), self.request_shutdown),
@@ -1843,7 +1852,15 @@ class Dashboard(ft.Container):
                                 height=30,
                                 fit=getattr(ft.BoxFit, "CONTAIN", None),
                             ),
-                            ft.Text("PassGuard", color=TEXT, size=19, weight=ft.FontWeight.BOLD, expand=True),
+                            ft.Text(
+                                "PassGuard",
+                                color=TEXT,
+                                size=19,
+                                weight=ft.FontWeight.BOLD,
+                                expand=True,
+                                max_lines=1,
+                                overflow=ft.TextOverflow.ELLIPSIS,
+                            ),
                             ft.Container(
                                 padding=padding_symmetric(horizontal=8, vertical=4),
                                 border_radius=999,
@@ -1855,6 +1872,14 @@ class Dashboard(ft.Container):
                                     font_family=MONO_FONT,
                                     weight=ft.FontWeight.W_600,
                                 ),
+                            ),
+                            ft.IconButton(
+                                icon=icon_or("WIFI_ROUNDED", ICONS.UPLOAD),
+                                icon_color=MUTED,
+                                tooltip="Wi-Fi Sync",
+                                on_click=self.open_lan_transfer,
+                                width=40,
+                                height=40,
                             ),
                             ft.IconButton(icon=ICONS.LOCK, icon_color=MUTED, tooltip="Lock Vault", on_click=self.request_lock, width=44, height=44),
                         ],
@@ -2738,34 +2763,100 @@ class Dashboard(ft.Container):
                 return
             self.open_import_password_dialog()
 
-    def open_lan_transfer(self, e=None):
+    def open_lan_transfer(self, e=None, *, initial_uri=None):
         self.record_activity()
         page = self.get_page()
         if not page:
             return
 
-        def handle_received_payload(payload: bytes) -> None:
-            self.pending_import_path = None
-            self.pending_import_payload = payload
-            self.open_import_password_dialog()
+        def _open():
+            def handle_received_payload(payload: bytes) -> None:
+                self.pending_import_path = None
+                self.pending_import_payload = payload
+                self.open_import_password_dialog()
 
-        open_lan_transfer_dialog(
-            page,
-            vault_filepath=self.vault_filepath,
-            tokens=self.tokens,
-            initial_mode="receive" if self.is_mobile else "send",
-            on_payload_received=handle_received_payload,
-            show_dialog=self.show_dialog,
-            close_dialog=self.close_dialog,
-            on_notify=lambda msg, ok: self.show_snack(msg, bgcolor=SUCCESS if ok else ERROR),
-        )
+            def _remember_host(addr: str, name: str = "") -> None:
+                clean_addr = (addr or "").strip()
+                if not clean_addr:
+                    return
+                clean_name = (name or "").strip()
+                if clean_addr == self.last_lan_host and not clean_name:
+                    clean_name = self.last_lan_name
+                self.last_lan_host = clean_addr
+                self.last_lan_name = clean_name
+                if self.on_remember_lan_host is not None:
+                    try:
+                        self.on_remember_lan_host(self.last_lan_host, self.last_lan_name)
+                    except Exception:
+                        pass
+
+            open_lan_transfer_dialog(
+                page,
+                vault_filepath=self.vault_filepath,
+                tokens=self.tokens,
+                initial_mode="receive" if self.is_mobile else "send",
+                initial_uri=initial_uri,
+                last_host=self.last_lan_host,
+                last_name=self.last_lan_name,
+                on_host_used=_remember_host,
+                on_payload_received=handle_received_payload,
+                show_dialog=self.show_dialog,
+                close_dialog=self.close_dialog,
+                on_notify=lambda msg, ok: self.show_snack(msg, bgcolor=SUCCESS if ok else ERROR),
+            )
+
+        self.guard_dirty(_open, title="Wi-Fi Sync")
 
     def open_import_password_dialog(self):
+        auto_match = None
+        if self.on_try_auto_decrypt_import is not None:
+            try:
+                auto_match = self.on_try_auto_decrypt_import(self.pending_import_path, self.pending_import_payload)
+            except Exception:
+                auto_match = None
+
+        use_auto_password = {"enabled": False}
+        preview_stats = None
+        if isinstance(auto_match, tuple) and len(auto_match) == 2:
+            _preview_vault, preview_stats = auto_match
+            use_auto_password["enabled"] = True
+
         import_mode = {"merge": True}
         mode_hint = ft.Text(
             "Keeps the newest copy of each entry and adds new entries/groups.",
             size=12,
             color=MUTED,
+        )
+        auto_stats_text = ft.Text(
+            preview_stats.summary() if preview_stats is not None else "",
+            size=12,
+            color=TEXT,
+        )
+        auto_banner = ft.Container(
+            visible=use_auto_password["enabled"],
+            padding=padding_symmetric(horizontal=12, vertical=8),
+            border_radius=10,
+            bgcolor=ACCENT_SOFT,
+            border=border_all(1, PRIMARY),
+            content=ft.Column(
+                [
+                    ft.Row(
+                        [
+                            ft.Icon(icon_or("CHECK_CIRCLE_ROUNDED", ICONS.CHECK_CIRCLE), size=16, color=PRIMARY),
+                            ft.Text(
+                                "Same Master Password detected",
+                                size=12,
+                                weight=ft.FontWeight.W_600,
+                                color=PRIMARY,
+                            ),
+                        ],
+                        spacing=6,
+                    ),
+                    auto_stats_text,
+                ],
+                spacing=2,
+                tight=True,
+            ),
         )
         merge_pill = ft.Container(
             expand=True,
@@ -2782,6 +2873,18 @@ class Dashboard(ft.Container):
             ink=True,
         )
         action_btn = flet_button("Merge", icon=ICONS.UPLOAD, elevation=0, style=primary_button_style(self.tokens))
+
+        password_field = ft.TextField(
+            label="Import Vault Password",
+            password=True,
+            can_reveal_password=True,
+            visible=not use_auto_password["enabled"],
+            bgcolor=SURFACE_LOW,
+            border_color=OUTLINE,
+            focused_border_color=PRIMARY,
+            color=TEXT,
+            dense=True,
+        )
 
         def refresh_mode_pills():
             is_merge = import_mode["merge"]
@@ -2806,13 +2909,16 @@ class Dashboard(ft.Container):
                 if is_merge
                 else "Replaces your entire local vault (keeps 3 auto backups)."
             )
+            auto_banner.visible = use_auto_password["enabled"]
+            auto_stats_text.visible = use_auto_password["enabled"] and bool(auto_stats_text.value) and is_merge
+            password_field.visible = not use_auto_password["enabled"]
             label_txt = "Merge" if is_merge else "Replace"
             if hasattr(action_btn, "content"):
                 action_btn.content = label_txt
             elif hasattr(action_btn, "text"):
                 action_btn.text = label_txt
             try:
-                if dialog.page is not None:
+                if _is_mounted(dialog):
                     dialog.update()
             except Exception:
                 pass
@@ -2824,29 +2930,35 @@ class Dashboard(ft.Container):
         merge_pill.on_click = lambda _e: set_merge(True)
         replace_pill.on_click = lambda _e: set_merge(False)
 
-        password_field = ft.TextField(
-            label="Import Vault Password",
-            password=True,
-            can_reveal_password=True,
-            bgcolor=SURFACE_LOW,
-            border_color=OUTLINE,
-            focused_border_color=PRIMARY,
-            color=TEXT,
-            dense=True,
-        )
-
         def close_dialog(e=None):
             self.pending_import_path = None
             self.pending_import_payload = None
             self.close_dialog(dialog)
 
         def confirm_import(e=None):
-            if not password_field.value:
+            if not use_auto_password["enabled"] and not password_field.value:
                 self.show_snack("Please enter the import vault password.", bgcolor=ERROR)
                 return
             try:
                 is_merge = import_mode["merge"]
-                if self.pending_import_payload is not None:
+                if use_auto_password["enabled"]:
+                    if self.pending_import_payload is not None:
+                        if not self.on_import_vault_payload:
+                            raise ValueError("Import payload handler is not configured.")
+                        result = self.on_import_vault_payload(
+                            self.pending_import_payload,
+                            "",
+                            merge=is_merge,
+                            use_current_password=True,
+                        )
+                    else:
+                        result = self.on_import_vault(
+                            self.pending_import_path,
+                            "",
+                            merge=is_merge,
+                            use_current_password=True,
+                        )
+                elif self.pending_import_payload is not None:
                     if not self.on_import_vault_payload:
                         raise ValueError("Import payload handler is not configured.")
                     try:
@@ -2887,6 +2999,16 @@ class Dashboard(ft.Container):
                 else:
                     self.show_snack("Vault imported successfully.", bgcolor=SUCCESS)
             except Exception as ex:
+                if use_auto_password["enabled"]:
+                    use_auto_password["enabled"] = False
+                    password_field.visible = True
+                    auto_banner.visible = False
+                    try:
+                        if _is_mounted(dialog):
+                            dialog.update()
+                        password_field.focus()
+                    except Exception:
+                        pass
                 password_field.value = ""
                 self.show_snack(f"Import Error: {ex}", bgcolor=ERROR)
 
@@ -2905,6 +3027,7 @@ class Dashboard(ft.Container):
                     [
                         ft.Row([merge_pill, replace_pill], spacing=8),
                         mode_hint,
+                        auto_banner,
                         password_field,
                     ],
                     spacing=10,
@@ -2919,10 +3042,11 @@ class Dashboard(ft.Container):
         )
         refresh_mode_pills()
         self.show_dialog(dialog)
-        try:
-            password_field.focus()
-        except Exception:
-            pass
+        if not use_auto_password["enabled"]:
+            try:
+                password_field.focus()
+            except Exception:
+                pass
 
     def select_entry(self, entry):
         self.record_activity()

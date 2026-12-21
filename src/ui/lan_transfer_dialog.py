@@ -86,6 +86,10 @@ def open_lan_transfer_dialog(
     vault_filepath: str,
     tokens: ThemeTokens = LIGHT_TOKENS,
     initial_mode: str | None = None,
+    initial_uri: str | None = None,
+    last_host: str = "",
+    last_name: str = "",
+    on_host_used: Callable[[str, str], None] | None = None,
     on_payload_received: Callable[[bytes], None],
     show_dialog: Callable[[ft.AlertDialog], None],
     close_dialog: Callable[[ft.AlertDialog], None],
@@ -93,14 +97,29 @@ def open_lan_transfer_dialog(
 ) -> None:
     """Open the unified LAN Wi-Fi transfer dialog (smart default: Host on mobile, Connect on PC)."""
     content_width, is_compact = _dialog_width(page)
-    start_mode = initial_mode if initial_mode in ("receive", "send") else ("receive" if is_compact else "send")
+    parsed_initial = parse_pairing_uri(initial_uri) if initial_uri else None
+    if parsed_initial is not None:
+        start_mode = "send"
+    else:
+        start_mode = (
+            initial_mode
+            if initial_mode in ("receive", "send")
+            else ("receive" if is_compact else "send")
+        )
+    peer_names: dict[str, str] = {}
+    clean_last_host = (last_host or "").strip()
+    if clean_last_host and last_name:
+        peer_names[clean_last_host] = last_name
     state: dict[str, object] = {
         "mode": start_mode,
         "receiver": None,
         "discovery": None,
         "pending_offer": None,
         "pairing_uri": "",
+        "pin": "",
         "sending": False,
+        "transfer_gen": 0,
+        "auto_filled_host": False,
         "closed": False,
     }
 
@@ -141,6 +160,15 @@ def open_lan_transfer_dialog(
         content_padding=padding_symmetric(horizontal=12, vertical=10),
     )
 
+    if parsed_initial is not None:
+        init_host, init_port, init_pin, init_name = parsed_initial
+        init_addr = f"{init_host}:{init_port}"
+        host_field.value = init_addr
+        if init_pin:
+            pin_field.value = init_pin
+        if init_name:
+            peer_names[init_addr] = init_name
+
     pin_display = ft.Text(
         "PIN: ---  ---",
         size=15,
@@ -151,10 +179,10 @@ def open_lan_transfer_dialog(
     qr_holder = ft.Container(
         bgcolor="#FFFFFF",
         border_radius=12,
-        padding=8,
+        padding=10,
         alignment=alignment_center(),
-        width=168,
-        height=168,
+        width=172,
+        height=172,
     )
     endpoint_text = ft.Text(
         "Starting...",
@@ -163,15 +191,24 @@ def open_lan_transfer_dialog(
         text_align=ft.TextAlign.CENTER,
     )
     send_btn = flet_button(
-        "Send",
-        icon=icon_or("SEND_ROUNDED", ICONS.UPLOAD),
+        "Send →",
         elevation=0,
         style=primary_button_style(tokens),
+        expand=True,
     )
     pull_btn = ft.OutlinedButton(
-        content="Pull",
-        icon=icon_or("DOWNLOAD_ROUNDED", ICONS.DOWNLOAD),
+        content="← Pull",
         style=outlined_button_style(tokens, accent=True),
+        expand=True,
+    )
+    cancel_btn = ft.TextButton(
+        "Cancel",
+        style=ghost_button_style(tokens, color=tokens.danger),
+    )
+    cancel_row = ft.Row(
+        [cancel_btn],
+        alignment=ft.MainAxisAlignment.CENTER,
+        visible=False,
     )
 
     switch_role_btn = ft.TextButton(
@@ -183,12 +220,17 @@ def open_lan_transfer_dialog(
         raw = getattr(e.control, "value", "") or ""
         parsed = parse_pairing_uri(raw)
         if parsed is None:
+            if (raw or "").strip():
+                state["auto_filled_host"] = True
             return
         host, port, pin, name = parsed
-        host_field.value = f"{host}:{port}"
+        addr = f"{host}:{port}"
+        host_field.value = addr
         if pin:
             pin_field.value = pin
-        label = f"{name} ({host}:{port})" if name else f"{host}:{port}"
+        if name:
+            peer_names[addr] = name
+        label = f"{name} ({addr})" if name else addr
         set_status(f"Pairing link loaded: {label}")
 
     host_field.on_change = handle_host_field_change
@@ -313,6 +355,7 @@ def open_lan_transfer_dialog(
             endpoint_text.value = "Could not start host"
             qr_holder.content = None
             state["pairing_uri"] = ""
+            state["pin"] = ""
             set_status(f"Error: {exc}", is_error=True)
             return
         pairing_uri = build_pairing_uri(
@@ -322,6 +365,7 @@ def open_lan_transfer_dialog(
             receiver.device_name,
         )
         state["pairing_uri"] = pairing_uri
+        state["pin"] = receiver.pin
         try:
             qr_holder.content = ft.Image(
                 src=pairing_qr_svg_bytes(pairing_uri, scale=5),
@@ -335,13 +379,28 @@ def open_lan_transfer_dialog(
             qr_holder.visible = False
         pin_display.value = f"PIN: {_format_pin(receiver.pin)}"
         endpoint_text.value = f"{receiver.local_ip}:{receiver.port} · {receiver.device_name}"
-        set_status("Ready — other device can Pull or Send.")
+        set_status("Ready.")
 
     def render_peers(peers: list[LanPeer]) -> None:
         if state["closed"] or state["mode"] != "send":
             return
+        seen_addrs: set[str] = set()
+        for peer in peers:
+            addr = f"{peer.host}:{peer.port}"
+            seen_addrs.add(addr)
+            peer_names[addr] = peer.name
+
+        if (
+            len(peers) == 1
+            and not state["auto_filled_host"]
+            and not (host_field.value or "").strip()
+        ):
+            host_field.value = f"{peers[0].host}:{peers[0].port}"
+            state["auto_filled_host"] = True
+
+        items: list[ft.Control] = []
         if not peers:
-            peers_column.controls = [
+            items.append(
                 ft.Container(
                     width=content_width,
                     padding=padding_symmetric(horizontal=10, vertical=10),
@@ -349,14 +408,13 @@ def open_lan_transfer_dialog(
                     bgcolor=tokens.surface_raised,
                     border=border_all(1, tokens.divider),
                     content=ft.Text(
-                        "Scanning same Wi-Fi... You can also enter IP:Port below.",
+                        "Scanning same Wi-Fi...",
                         size=12,
                         color=tokens.muted,
                     ),
                 )
-            ]
+            )
         else:
-            items: list[ft.Control] = []
             for peer in peers:
                 addr = f"{peer.host}:{peer.port}"
                 items.append(
@@ -393,7 +451,42 @@ def open_lan_transfer_dialog(
                         ),
                     )
                 )
-            peers_column.controls = items
+
+        if clean_last_host and clean_last_host not in seen_addrs:
+            recent_label = f"Recent: {last_name or clean_last_host}"
+            items.append(
+                ft.Container(
+                    bgcolor=tokens.surface_raised,
+                    border=border_all(1, tokens.outline),
+                    border_radius=10,
+                    padding=padding_symmetric(horizontal=10, vertical=6),
+                    ink=True,
+                    on_click=lambda _e, target=clean_last_host: (
+                        setattr(host_field, "value", target),
+                        set_status(f"Selected {target}"),
+                    ),
+                    content=ft.Row(
+                        [
+                            ft.Icon(
+                                icon_or("HISTORY_ROUNDED", ICONS.SETTINGS),
+                                size=14,
+                                color=tokens.accent,
+                            ),
+                            ft.Text(
+                                recent_label,
+                                size=12,
+                                weight=ft.FontWeight.W_500,
+                                color=tokens.text,
+                                expand=True,
+                            ),
+                            ft.Text("Use", size=12, weight=ft.FontWeight.W_600, color=tokens.accent),
+                        ],
+                        spacing=6,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                )
+            )
+        peers_column.controls = items
         _safe_update(dialog)
 
     def start_send() -> None:
@@ -409,6 +502,29 @@ def open_lan_transfer_dialog(
         except OSError:
             render_peers([])
             set_status("Broadcast unavailable — enter Receiver IP:Port manually.")
+
+    def _set_sending(active: bool) -> None:
+        state["sending"] = active
+        send_btn.disabled = active
+        pull_btn.disabled = active
+        switch_role_btn.disabled = active
+        cancel_row.visible = active
+
+    def handle_cancel_click(_e=None) -> None:
+        if not state["sending"]:
+            return
+        state["transfer_gen"] = int(state["transfer_gen"]) + 1
+        _set_sending(False)
+        set_status("Cancelled.")
+
+    def _notify_host_used(host: str, port: int) -> None:
+        if on_host_used is None:
+            return
+        addr = f"{host}:{port}"
+        try:
+            on_host_used(addr, peer_names.get(addr, ""))
+        except Exception:
+            pass
 
     def handle_send_click(_e=None) -> None:
         if state["sending"]:
@@ -434,10 +550,9 @@ def open_lan_transfer_dialog(
             set_status(f"Could not read vault file: {exc}", is_error=True)
             return
 
-        state["sending"] = True
-        send_btn.disabled = True
-        pull_btn.disabled = True
-        switch_role_btn.disabled = True
+        gen = int(state["transfer_gen"]) + 1
+        state["transfer_gen"] = gen
+        _set_sending(True)
         set_status(f"Sending to {host}:{port} — waiting for approval...")
 
         def worker() -> None:
@@ -450,12 +565,10 @@ def open_lan_transfer_dialog(
                     sender_name=get_device_name(),
                 )
                 def _on_success() -> None:
-                    if state["closed"]:
+                    if state["closed"] or gen != state["transfer_gen"]:
                         return
-                    state["sending"] = False
-                    send_btn.disabled = False
-                    pull_btn.disabled = False
-                    switch_role_btn.disabled = False
+                    _set_sending(False)
+                    _notify_host_used(host, port)
                     if on_notify:
                         on_notify("Encrypted vault sent over Wi-Fi.", True)
                     handle_close()
@@ -463,12 +576,9 @@ def open_lan_transfer_dialog(
             except Exception as exc:
                 err_msg = str(exc)
                 def _on_error() -> None:
-                    if state["closed"]:
+                    if state["closed"] or gen != state["transfer_gen"]:
                         return
-                    state["sending"] = False
-                    send_btn.disabled = False
-                    pull_btn.disabled = False
-                    switch_role_btn.disabled = False
+                    _set_sending(False)
                     set_status(err_msg, is_error=True)
                 _run_on_ui(page, _on_error)
 
@@ -488,10 +598,9 @@ def open_lan_transfer_dialog(
             set_status("Enter the 6-digit pairing PIN shown on host.", is_error=True)
             return
 
-        state["sending"] = True
-        send_btn.disabled = True
-        pull_btn.disabled = True
-        switch_role_btn.disabled = True
+        gen = int(state["transfer_gen"]) + 1
+        state["transfer_gen"] = gen
+        _set_sending(True)
         set_status(f"Requesting vault from {host}:{port} — tap Allow on host...")
 
         def worker() -> None:
@@ -503,24 +612,19 @@ def open_lan_transfer_dialog(
                     requester_name=get_device_name(),
                 )
                 def _on_success() -> None:
-                    if state["closed"]:
+                    if state["closed"] or gen != state["transfer_gen"]:
                         return
-                    state["sending"] = False
-                    send_btn.disabled = False
-                    pull_btn.disabled = False
-                    switch_role_btn.disabled = False
+                    _set_sending(False)
+                    _notify_host_used(host, port)
                     handle_close()
                     on_payload_received(received_payload)
                 _run_on_ui(page, _on_success)
             except Exception as exc:
                 err_msg = str(exc)
                 def _on_error() -> None:
-                    if state["closed"]:
+                    if state["closed"] or gen != state["transfer_gen"]:
                         return
-                    state["sending"] = False
-                    send_btn.disabled = False
-                    pull_btn.disabled = False
-                    switch_role_btn.disabled = False
+                    _set_sending(False)
                     set_status(err_msg, is_error=True)
                 _run_on_ui(page, _on_error)
 
@@ -528,6 +632,7 @@ def open_lan_transfer_dialog(
 
     send_btn.on_click = handle_send_click
     pull_btn.on_click = handle_pull_click
+    cancel_btn.on_click = handle_cancel_click
 
     def switch_mode(mode: str) -> None:
         if state["sending"]:
@@ -550,32 +655,34 @@ def open_lan_transfer_dialog(
 
     switch_role_btn.on_click = lambda _e: switch_mode("send" if state["mode"] == "receive" else "receive")
 
-    def copy_pairing_uri(_e=None) -> None:
-        uri = str(state.get("pairing_uri") or "")
-        if not uri:
+    def _copy_to_clipboard(text: str, success_msg: str, error_msg: str) -> None:
+        if not text:
             return
         clipboard_service = getattr(ft, "Clipboard", None)
 
         async def _copy_async() -> None:
             if clipboard_service is not None:
                 try:
-                    result = clipboard_service().set(uri)
+                    result = clipboard_service().set(text)
                     if inspect.isawaitable(result):
                         await result
-                    set_status("Pairing link copied.")
+                    if not state["closed"]:
+                        set_status(success_msg)
                     return
                 except Exception:
                     pass
             if hasattr(page, "set_clipboard"):
                 try:
-                    result = page.set_clipboard(uri)
+                    result = page.set_clipboard(text)
                     if inspect.isawaitable(result):
                         await result
-                    set_status("Pairing link copied.")
+                    if not state["closed"]:
+                        set_status(success_msg)
                     return
                 except Exception:
                     pass
-            set_status("Could not copy pairing link.", is_error=True)
+            if not state["closed"]:
+                set_status(error_msg, is_error=True)
 
         if hasattr(page, "run_task"):
             try:
@@ -586,12 +693,47 @@ def open_lan_transfer_dialog(
 
         if hasattr(page, "set_clipboard"):
             try:
-                page.set_clipboard(uri)
-                set_status("Pairing link copied.")
+                page.set_clipboard(text)
+                set_status(success_msg)
                 return
             except Exception:
                 pass
-        set_status("Could not copy pairing link.", is_error=True)
+        set_status(error_msg, is_error=True)
+
+    def copy_pairing_uri(_e=None) -> None:
+        _copy_to_clipboard(
+            str(state.get("pairing_uri") or ""),
+            "Pairing link copied.",
+            "Could not copy pairing link.",
+        )
+
+    def copy_pin(_e=None) -> None:
+        _copy_to_clipboard(
+            str(state.get("pin") or ""),
+            "PIN copied.",
+            "Could not copy PIN.",
+        )
+
+    pin_chip = ft.Container(
+        border_radius=8,
+        padding=padding_symmetric(horizontal=10, vertical=4),
+        ink=True,
+        on_click=copy_pin,
+        content=ft.Row(
+            [
+                pin_display,
+                ft.Icon(
+                    icon_or("CONTENT_COPY_ROUNDED", ICONS.COPY),
+                    size=14,
+                    color=tokens.muted,
+                ),
+            ],
+            spacing=6,
+            alignment=ft.MainAxisAlignment.CENTER,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            tight=True,
+        ),
+    )
 
     receive_body.controls = [
         ft.Container(
@@ -599,21 +741,21 @@ def open_lan_transfer_dialog(
             bgcolor=tokens.surface_raised,
             border=border_all(1, tokens.divider),
             border_radius=12,
-            padding=padding_symmetric(horizontal=14, vertical=14),
+            padding=padding_symmetric(horizontal=14, vertical=12),
             alignment=alignment_center(),
             content=ft.Column(
                 [
                     qr_holder,
-                    pin_display,
+                    pin_chip,
                     endpoint_text,
                     ft.TextButton(
-                        "Copy pairing link",
+                        "Copy link",
                         icon=icon_or("CONTENT_COPY_ROUNDED", ICONS.COPY),
                         style=ghost_button_style(tokens, color=tokens.accent),
                         on_click=copy_pairing_uri,
                     ),
                 ],
-                spacing=6,
+                spacing=4,
                 horizontal_alignment=ft.CrossAxisAlignment.CENTER,
                 tight=True,
             ),
@@ -622,11 +764,11 @@ def open_lan_transfer_dialog(
     ]
 
     send_body.controls = [
-        ft.Text("Nearby hosts", size=12, weight=ft.FontWeight.W_600, color=tokens.muted),
         peers_column,
         host_field,
         pin_field,
-        ft.Row([pull_btn, send_btn], spacing=8, alignment=ft.MainAxisAlignment.END),
+        ft.Row([pull_btn, send_btn], spacing=8),
+        cancel_row,
     ]
 
     dialog = ft.AlertDialog(

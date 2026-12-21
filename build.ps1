@@ -73,6 +73,8 @@ if ($Target -eq "Apk") {
         "--build-version", $appVersion,
         "--build-number", $buildNumber,
         "--android-permissions", "android.permission.REQUEST_INSTALL_PACKAGES=true",
+        "--deep-linking-scheme", "passguard",
+        "--deep-linking-host", "lan",
         "--yes",
         "--no-rich-output"
     )
