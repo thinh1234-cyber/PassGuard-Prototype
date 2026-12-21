@@ -27,22 +27,19 @@ PassGuard Prototype keeps your credentials in a single encrypted local vault (`.
 
 ## Highlights
 
-- **Local-first vault** — encrypted on device with `Argon2id` + `AES-256-GCM` (with AAD) and backward compatibility for legacy vaults.
-- **Quick PIN unlock** — unlock daily with a 6-digit local PIN while keeping your Master Password required for backups and transfers.
-- **Direct Wi-Fi sync (Push & Pull)** — pair Windows and Android on the same network using a scannable QR code (`passguard://lan` deep link on Android) and a one-time 6-digit PIN.
-- **Non-destructive merge** — preview added, updated, and kept items before merging; supports 1-click merge when both vaults share the same password.
-- **Organized & recoverable** — custom groups with SVG icons, built-in brand icons (including popular Vietnamese services), Trash recovery, atomic writes, and 3 rotating backups with healing mode.
-- **In-app updates** — opt-in check against GitHub Releases with progress bar, SHA-256 verification, in-place Windows restart, and Android APK installer handoff.
-- **Light & Dark UI** — responsive desktop and mobile layouts built with Python and Flet.
+- **Local-first encryption** — single `.passguard` file secured with `Argon2id` + `AES-256-GCM`.
+- **Quick PIN unlock** — 6-digit local PIN for daily use; Master Password stays required for backups and sync.
+- **Direct Wi-Fi sync** — push or pull between Windows and Android via QR code and one-time PIN.
+- **Smart merge** — preview changes before merging, with 1-click merge when passwords match.
+- **Groups & recovery** — custom groups, built-in brand icons (including Vietnamese services), Trash, and rotating backups.
+- **In-app updates** — opt-in GitHub Releases check with SHA-256 verification.
 
 ## Quick Download
 
-Download prebuilt binaries from the [Releases page](https://github.com/thinh1234-cyber/PassGuard-Prototype/releases/latest) (each release includes `SHA256SUMS.txt`):
+Get the latest binaries (with `SHA256SUMS.txt`) from the [Releases page](https://github.com/thinh1234-cyber/PassGuard-Prototype/releases/latest):
 
-| Platform | Artifact | Storage location |
-|----------|----------|------------------|
-| **Windows (x64)** | `PassGuardPrototype-vX.Y.Z-windows-x64.exe` | Folder containing the `.exe` |
-| **Android (arm64-v8a)** | `PassGuardPrototype-vX.Y.Z-android-arm64-v8a.apk` | App-private storage (`FLET_APP_STORAGE_DATA`) |
+- **Windows (x64):** `PassGuardPrototype-vX.Y.Z-windows-x64.exe`
+- **Android (arm64-v8a):** `PassGuardPrototype-vX.Y.Z-android-arm64-v8a.apk`
 
 ## Wi-Fi Sync
 
@@ -101,5 +98,5 @@ To support in-place Android upgrades without signature conflicts, configure thes
 ---
 
 <div align="center">
-  Built by <b>Nguyễn Lê Trường Thịnh (Kyle)</b>
+  Built by <b>Kyle</b>
 </div>
