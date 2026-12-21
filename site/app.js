@@ -10,6 +10,11 @@
       "nav.features": "Features",
       "nav.sync": "Wi-Fi Sync",
       "nav.privacy": "Privacy",
+      "chips.encrypted": "Local vault",
+      "chips.noCloud": "No cloud",
+      "diagram.pc": "Windows PC",
+      "diagram.android": "Android Phone",
+      "diagram.channel": "Encrypted LAN · QR + PIN",
       "hero.title": "Your passwords stay on your devices.",
       "hero.lead":
         "A clean, offline-first password manager for Windows and Android. No cloud account, no subscription — just an encrypted local vault that syncs straight over your Wi-Fi.",
@@ -23,6 +28,7 @@
       "preview.caption":
         "Scan this QR to open PassGuard on your phone — or pair two devices over the same Wi-Fi.",
       "preview.pinLabel": "One-time PIN",
+      "preview.pinCopied": "Copied",
       "features.title": "Built for everyday speed and peace of mind",
       "features.subtitle":
         "Everything stays focused on managing, finding, and syncing accounts without clutter.",
@@ -65,6 +71,11 @@
       "nav.features": "Tính năng",
       "nav.sync": "Đồng bộ Wi-Fi",
       "nav.privacy": "Quyền riêng tư",
+      "chips.encrypted": "Kho cục bộ",
+      "chips.noCloud": "Không cloud",
+      "diagram.pc": "Máy tính Windows",
+      "diagram.android": "Điện thoại Android",
+      "diagram.channel": "Mạng LAN mã hóa · QR + PIN",
       "hero.title": "Mật khẩu chỉ nằm trên thiết bị của bạn.",
       "hero.lead":
         "Trình quản lý mật khẩu ưu tiên ngoại tuyến cho Windows và Android. Không tài khoản đám mây, không thuê bao — chỉ là kho dữ liệu mã hóa cục bộ đồng bộ trực tiếp qua Wi-Fi.",
@@ -78,6 +89,7 @@
       "preview.caption":
         "Quét mã QR này để mở trang PassGuard trên điện thoại — hoặc ghép đôi hai thiết bị cùng Wi-Fi.",
       "preview.pinLabel": "PIN dùng một lần",
+      "preview.pinCopied": "Đã sao chép",
       "features.title": "Gọn nhẹ cho dùng hằng ngày, an tâm khi lưu trữ",
       "features.subtitle":
         "Mọi thứ đều tập trung vào việc quản lý, tìm kiếm và đồng bộ tài khoản không rườm rà.",
@@ -120,6 +132,7 @@
 
   let currentLang = "en";
   let releaseTag = "";
+  let copyTimer = null;
 
   function detectInitialLang() {
     try {
@@ -175,6 +188,63 @@
     } catch (_) {}
   }
 
+  function initScrollReveal() {
+    const items = Array.from(document.querySelectorAll(".reveal"));
+    if (!items.length) return;
+
+    // Assign subtle stagger inside sibling grids/lists
+    items.forEach((el) => {
+      const parent = el.parentElement;
+      if (!parent) return;
+      const siblings = Array.from(parent.children).filter((c) => c.classList.contains("reveal"));
+      const idx = siblings.indexOf(el);
+      if (idx > 0) {
+        el.style.setProperty("--reveal-delay", `${Math.min(idx * 75, 280)}ms`);
+      }
+    });
+
+    if (!("IntersectionObserver" in window)) {
+      items.forEach((el) => el.classList.add("is-visible"));
+      return;
+    }
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        entries.forEach((entry) => {
+          if (entry.isIntersecting) {
+            entry.target.classList.add("is-visible");
+            observer.unobserve(entry.target);
+          }
+        });
+      },
+      { threshold: 0.14, rootMargin: "0px 0px -32px 0px" }
+    );
+
+    items.forEach((el) => observer.observe(el));
+  }
+
+  function initPinCopy() {
+    const btn = document.getElementById("pin-copy-btn");
+    const label = document.getElementById("pin-status-label");
+    if (!btn || !label) return;
+
+    btn.addEventListener("click", async () => {
+      const pin = btn.getAttribute("data-pin") || "809355";
+      try {
+        await navigator.clipboard.writeText(pin);
+      } catch (_) {
+        // Ignore clipboard denial on non-HTTPS previews
+      }
+      btn.classList.add("copied");
+      label.textContent = I18N[currentLang]["preview.pinCopied"];
+      if (copyTimer) clearTimeout(copyTimer);
+      copyTimer = setTimeout(() => {
+        btn.classList.remove("copied");
+        label.textContent = I18N[currentLang]["preview.pinLabel"];
+      }, 1600);
+    });
+  }
+
   async function loadLatestRelease() {
     const versionEl = document.getElementById("release-version");
     const winLink = document.getElementById("dl-windows");
@@ -222,6 +292,8 @@
 
   applyTheme(detectInitialTheme());
   applyLang(detectInitialLang());
+  initScrollReveal();
+  initPinCopy();
 
   document.querySelectorAll(".lang-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
