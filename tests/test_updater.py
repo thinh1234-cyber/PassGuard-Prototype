@@ -3,9 +3,13 @@ import threading
 
 import pytest
 
+from urllib.request import Request
+
 from src.update_checker import ReleaseAsset, ReleaseInfo, parse_version
 from src.updater import (
     UpdateCancelledError,
+    _ValidatedRedirectHandler,
+    _fetch_validated_text,
     build_windows_updater_script,
     cleanup_old_executable,
     download_and_verify_asset,
@@ -30,8 +34,10 @@ def _make_release(assets):
 
 def test_validate_download_url_allows_github_https():
     assert validate_download_url("https://github.com/org/repo/releases/download/v1/app.exe")
+    assert validate_download_url("https://api.github.com/repos/org/repo/releases/assets/1")
     assert validate_download_url("https://objects.githubusercontent.com/some/path/app.apk")
     assert validate_download_url("https://release-assets.githubusercontent.com/asset")
+    assert validate_download_url("https://github-releases.githubusercontent.com/asset")
 
 
 @pytest.mark.parametrize(
@@ -40,12 +46,28 @@ def test_validate_download_url_allows_github_https():
         "http://github.com/org/repo/releases/download/v1/app.exe",
         "https://evil.example.com/app.exe",
         "https://github.com.evil.example/app.exe",
+        "https://raw.githubusercontent.com/org/repo/main/app.exe",
+        "https://gist.github.com/user/12345",
         "file:///tmp/app.exe",
     ],
 )
 def test_validate_download_url_rejects_untrusted_urls(bad_url):
     with pytest.raises(ValueError):
         validate_download_url(bad_url)
+
+
+def test_validated_redirect_handler_rejects_disallowed_target():
+    handler = _ValidatedRedirectHandler()
+    req = Request("https://github.com/org/repo/releases/download/v1/app.exe")
+    with pytest.raises(ValueError, match="Untrusted update download host"):
+        handler.redirect_request(
+            req,
+            None,
+            302,
+            "Found",
+            {},
+            "https://raw.githubusercontent.com/org/repo/main/evil.exe",
+        )
 
 
 def test_select_release_asset_picks_matching_platform_and_arch():
@@ -183,18 +205,53 @@ def test_download_and_verify_asset_propagates_cancellation(tmp_path):
     assert not list(tmp_path.iterdir())
 
 
+@pytest.mark.parametrize(
+    "bad_name",
+    [
+        "",
+        ".",
+        "..",
+        "../evil.exe",
+        "..\\evil.exe",
+        "sub/evil.exe",
+        "sub\\evil.exe",
+        "evil.exe\x00.txt",
+    ],
+)
+def test_download_and_verify_asset_rejects_path_traversal(tmp_path, bad_name):
+    asset = ReleaseAsset(
+        "PassGuardPrototype-windows-x64.exe",
+        "https://github.com/a/b/win.exe",
+        digest=f"sha256:{'a' * 64}",
+    )
+    release = _make_release([asset])
+
+    with pytest.raises(ValueError, match="Invalid update filename"):
+        download_and_verify_asset(
+            release,
+            asset,
+            tmp_path,
+            filename=bad_name,
+            downloader=lambda *a, **kw: pytest.fail("downloader should not be called"),
+        )
+
+
 def test_build_windows_updater_script_has_safe_swap_and_restart(tmp_path):
-    current_exe = tmp_path / "PassGuardPrototype.exe"
+    current_exe = tmp_path / "PassGuard%Prototype.exe"
     new_exe = tmp_path / "PassGuardPrototype.exe.new"
     backup_exe = tmp_path / "PassGuardPrototype.exe.old"
 
     script = build_windows_updater_script(12345, current_exe, new_exe, backup_exe)
+    escaped_current = str(current_exe).replace("%", "%%")
 
+    assert "chcp 65001 >nul" in script
     assert "12345" in script
-    assert "tasklist /FI" in script
-    assert "ping -n 2 127.0.0.1" in script
-    assert "timeout /t" not in script
-    assert f'set "CURRENT_EXE={current_exe}"' in script
+    assert 'tasklist /FI "PID eq %PID%" /NH 2>nul | findstr /R /C:" %PID% " >nul' in script
+    assert 'find "%PID%"' not in script
+    assert "ping -n 2 127.0.0.1 >nul" in script
+    assert "timeout /t 1" not in script
+    assert "GEQ 10" in script
+    assert f'set "CURRENT_EXE={escaped_current}"' in script
     assert f'set "NEW_EXE={new_exe}"' in script
     assert f'set "BACKUP_EXE={backup_exe}"' in script
     assert 'move /Y "%CURRENT_EXE%" "%BACKUP_EXE%"' in script
@@ -216,3 +273,35 @@ def test_cleanup_old_executable_removes_leftovers(tmp_path):
     assert current_exe.exists()
     assert not old_exe.exists()
     assert not new_exe.exists()
+
+
+def test_fetch_validated_text_rejects_disallowed_url():
+    with pytest.raises(ValueError, match="Untrusted update download host"):
+        _fetch_validated_text("https://raw.githubusercontent.com/org/repo/main/SHA256SUMS.txt")
+
+
+def test_fetch_validated_text_rejects_oversized_response(monkeypatch):
+    class _FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def geturl(self):
+            return "https://github.com/org/repo/releases/download/v1/SHA256SUMS.txt"
+
+        def read(self, n):
+            return b"x" * n
+
+    class _FakeOpener:
+        def open(self, request, timeout=15.0):
+            return _FakeResponse()
+
+    monkeypatch.setattr("src.updater.build_opener", lambda *handlers: _FakeOpener())
+
+    with pytest.raises(ValueError, match="exceeded 10 bytes"):
+        _fetch_validated_text(
+            "https://github.com/org/repo/releases/download/v1/SHA256SUMS.txt",
+            max_bytes=10,
+        )

@@ -10,24 +10,35 @@ import tempfile
 import threading
 from typing import Callable
 from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 from src.update_checker import (
     ReleaseAsset,
     ReleaseInfo,
     build_ssl_context,
-    fetch_text,
     parse_sha256sums,
     verify_file_sha256,
 )
 from src.version import APP_NAME, APP_VERSION
 
 
-ALLOWED_DOWNLOAD_HOSTS = (
-    "github.com",
-    "objects.githubusercontent.com",
-    "release-assets.githubusercontent.com",
+ALLOWED_DOWNLOAD_HOSTS = frozenset(
+    {
+        "github.com",
+        "api.github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "github-releases.githubusercontent.com",
+    }
 )
+
+
+class _ValidatedRedirectHandler(HTTPRedirectHandler):
+    """Validate redirect targets against the download URL allowlist before following."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        validate_download_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 class UpdateCancelledError(Exception):
@@ -44,12 +55,7 @@ def validate_download_url(url: str) -> str:
     if not hostname:
         raise ValueError("Update download URL is missing a hostname.")
 
-    allowed = (
-        hostname in ALLOWED_DOWNLOAD_HOSTS
-        or hostname.endswith(".githubusercontent.com")
-        or hostname.endswith(".github.com")
-    )
-    if not allowed:
+    if hostname not in ALLOWED_DOWNLOAD_HOSTS:
         raise ValueError(f"Untrusted update download host: {hostname!r}")
 
     return url
@@ -88,10 +94,36 @@ def find_checksums_asset(release: ReleaseInfo) -> ReleaseAsset | None:
     return None
 
 
+def _fetch_validated_text(
+    url: str,
+    *,
+    timeout: float = 15.0,
+    max_bytes: int = 1024 * 1024,
+) -> str:
+    """Fetch UTF-8 text from a validated GitHub release URL with redirect validation."""
+    validate_download_url(url)
+    request = Request(
+        url,
+        headers={"User-Agent": f"{APP_NAME}/{APP_VERSION}"},
+    )
+    opener = build_opener(
+        HTTPSHandler(context=build_ssl_context()),
+        _ValidatedRedirectHandler(),
+    )
+    with opener.open(request, timeout=timeout) as response:
+        final_url = response.geturl()
+        if final_url:
+            validate_download_url(final_url)
+        data = response.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"Update metadata response exceeded {max_bytes} bytes.")
+    return data.decode("utf-8")
+
+
 def resolve_expected_sha256(
     release: ReleaseInfo,
     asset: ReleaseAsset,
-    text_fetcher: Callable[[str], str] = fetch_text,
+    text_fetcher: Callable[[str], str] = _fetch_validated_text,
 ) -> str:
     """Resolve the expected SHA-256 hex digest for a release asset."""
     if asset.sha256:
@@ -136,9 +168,13 @@ def download_file_with_progress(
         url,
         headers={"User-Agent": f"{APP_NAME}/{APP_VERSION}"},
     )
+    opener = build_opener(
+        HTTPSHandler(context=build_ssl_context()),
+        _ValidatedRedirectHandler(),
+    )
     downloaded = 0
     try:
-        with urlopen(request, timeout=timeout, context=build_ssl_context()) as response:
+        with opener.open(request, timeout=timeout) as response:
             final_url = response.geturl()
             if final_url:
                 validate_download_url(final_url)
@@ -172,6 +208,16 @@ def download_file_with_progress(
         raise
 
 
+def _sanitize_download_filename(raw_name: str) -> str:
+    """Validate a release asset filename to prevent path traversal."""
+    if not raw_name or "\x00" in raw_name or "/" in raw_name or "\\" in raw_name:
+        raise ValueError(f"Invalid update filename: {raw_name!r}")
+    sanitized = Path(raw_name).name
+    if not sanitized or sanitized in {".", ".."} or sanitized != raw_name:
+        raise ValueError(f"Invalid update filename: {raw_name!r}")
+    return sanitized
+
+
 def download_and_verify_asset(
     release: ReleaseInfo,
     asset: ReleaseAsset,
@@ -180,7 +226,7 @@ def download_and_verify_asset(
     on_progress: Callable[[int, int | None], None] | None = None,
     on_stage: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
-    text_fetcher: Callable[[str], str] = fetch_text,
+    text_fetcher: Callable[[str], str] = _fetch_validated_text,
     downloader: Callable[..., Path] = download_file_with_progress,
 ) -> Path:
     """Resolve SHA-256, download the asset, and verify integrity before returning its path."""
@@ -190,7 +236,11 @@ def download_and_verify_asset(
 
     destination_dir = Path(destination_dir)
     destination_dir.mkdir(parents=True, exist_ok=True)
-    target_path = destination_dir / (filename or asset.name)
+    raw_name = asset.name if filename is None else filename
+    safe_name = _sanitize_download_filename(raw_name)
+    target_path = destination_dir / safe_name
+    if not target_path.resolve().is_relative_to(destination_dir.resolve()):
+        raise ValueError(f"Update destination escapes directory: {safe_name!r}")
 
     if on_stage is not None:
         on_stage("Downloading update...")
@@ -237,6 +287,11 @@ def cleanup_old_executable(current_exe: Path | None = None) -> None:
             pass
 
 
+def _escape_batch_value(value: str) -> str:
+    """Escape percent signs for safe assignment in a Windows batch set statement."""
+    return value.replace("%", "%%")
+
+
 def build_windows_updater_script(
     pid: int,
     current_exe: Path,
@@ -244,12 +299,13 @@ def build_windows_updater_script(
     backup_exe: Path,
 ) -> str:
     """Build a detached Windows batch script that swaps the executable and restarts it."""
-    current = str(current_exe)
-    new = str(new_exe)
-    backup = str(backup_exe)
+    current = _escape_batch_value(str(current_exe))
+    new = _escape_batch_value(str(new_exe))
+    backup = _escape_batch_value(str(backup_exe))
     return "\r\n".join(
         [
             "@echo off",
+            "chcp 65001 >nul",
             "setlocal",
             f"set \"PID={int(pid)}\"",
             f"set \"CURRENT_EXE={current}\"",
@@ -257,7 +313,7 @@ def build_windows_updater_script(
             f"set \"BACKUP_EXE={backup}\"",
             "set /a TRIES=0",
             ":wait_loop",
-            "tasklist /FI \"PID eq %PID%\" 2>nul | find \"%PID%\" >nul",
+            'tasklist /FI "PID eq %PID%" /NH 2>nul | findstr /R /C:" %PID% " >nul',
             "if not errorlevel 1 (",
             "    set /a TRIES+=1",
             "    if %TRIES% GEQ 30 goto do_swap",
@@ -266,12 +322,26 @@ def build_windows_updater_script(
             ")",
             ":do_swap",
             "if exist \"%BACKUP_EXE%\" del /F /Q \"%BACKUP_EXE%\" >nul 2>&1",
+            "set /a MOVE_TRIES=0",
+            ":backup_loop",
             "move /Y \"%CURRENT_EXE%\" \"%BACKUP_EXE%\" >nul 2>&1",
-            "if errorlevel 1 exit /b 1",
+            "if errorlevel 1 (",
+            "    set /a MOVE_TRIES+=1",
+            "    if %MOVE_TRIES% GEQ 10 exit /b 1",
+            "    ping -n 2 127.0.0.1 >nul",
+            "    goto backup_loop",
+            ")",
+            "set /a MOVE_TRIES=0",
+            ":replace_loop",
             "move /Y \"%NEW_EXE%\" \"%CURRENT_EXE%\" >nul 2>&1",
             "if errorlevel 1 (",
-            "    move /Y \"%BACKUP_EXE%\" \"%CURRENT_EXE%\" >nul 2>&1",
-            "    exit /b 1",
+            "    set /a MOVE_TRIES+=1",
+            "    if %MOVE_TRIES% GEQ 10 (",
+            "        move /Y \"%BACKUP_EXE%\" \"%CURRENT_EXE%\" >nul 2>&1",
+            "        exit /b 1",
+            "    )",
+            "    ping -n 2 127.0.0.1 >nul",
+            "    goto replace_loop",
             ")",
             "start \"\" \"%CURRENT_EXE%\"",
             "(goto) 2>nul & del /F /Q \"%~f0\"",
@@ -293,7 +363,7 @@ def launch_windows_self_update(
 
     script_path = Path(tempfile.gettempdir()) / f"passguard_updater_{pid}.cmd"
     script_content = build_windows_updater_script(pid, current_exe, new_exe, backup_exe)
-    script_path.write_text(script_content, encoding="utf-8")
+    script_path.write_text(script_content, encoding="utf-8", newline="")
 
     creationflags = (
         getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)

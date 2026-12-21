@@ -100,3 +100,82 @@ def test_merge_trash_excludes_active_entries():
     merged, _stats = merge_vaults(current, incoming)
     trash_ids = {t.id for t in merged.trash}
     assert trash_ids == {"deleted-local", "deleted-remote"}
+
+
+def test_merge_remote_deletion_newer_than_local_active_wins():
+    current = Vault(
+        entries=[
+            Entry(id="del-me", title="OldAccount", updated_at="2026-12-20T09:00:00+00:00"),
+            Entry(id="stay", title="KeepMe", updated_at="2026-12-20T09:00:00+00:00"),
+        ]
+    )
+    incoming = Vault(
+        trash=[
+            Entry(
+                id="del-me",
+                title="OldAccount",
+                updated_at="2026-12-20T09:00:00+00:00",
+                deleted_at="2026-12-20T12:00:00+00:00",
+            ),
+        ]
+    )
+    merged, stats = merge_vaults(current, incoming)
+    assert [e.id for e in merged.entries] == ["stay"]
+    assert [t.id for t in merged.trash] == ["del-me"]
+    assert stats.kept == 1
+    assert stats.added == 0
+    assert stats.updated == 0
+    # Input vaults must remain untouched.
+    assert {e.id for e in current.entries} == {"del-me", "stay"}
+    assert current.trash == []
+
+
+def test_merge_local_deletion_newer_than_remote_active_wins():
+    current = Vault(
+        trash=[
+            Entry(
+                id="del-local",
+                title="DeletedHere",
+                updated_at="2026-12-20T09:00:00+00:00",
+                deleted_at="2026-12-20T13:00:00+00:00",
+            ),
+        ]
+    )
+    incoming = Vault(
+        entries=[
+            Entry(id="del-local", title="DeletedHere", updated_at="2026-12-20T10:00:00+00:00"),
+            Entry(id="new-remote", title="NewItem", updated_at="2026-12-20T10:00:00+00:00"),
+        ]
+    )
+    merged, stats = merge_vaults(current, incoming)
+    assert [e.id for e in merged.entries] == ["new-remote"]
+    assert [t.id for t in merged.trash] == ["del-local"]
+    assert stats.added == 1
+    assert stats.updated == 0
+    assert stats.kept == 0
+    # Input vaults must remain untouched.
+    assert {e.id for e in incoming.entries} == {"del-local", "new-remote"}
+
+
+def test_merge_newer_active_restore_beats_older_trash_entry():
+    current = Vault(
+        trash=[
+            Entry(
+                id="restored-item",
+                title="BackAgain",
+                updated_at="2026-12-20T08:00:00+00:00",
+                deleted_at="2026-12-20T09:00:00+00:00",
+            ),
+        ]
+    )
+    incoming = Vault(
+        entries=[
+            Entry(id="restored-item", title="BackAgain", updated_at="2026-12-20T14:00:00+00:00"),
+        ]
+    )
+    merged, stats = merge_vaults(current, incoming)
+    assert [e.id for e in merged.entries] == ["restored-item"]
+    assert merged.trash == []
+    assert stats.added == 1
+    assert stats.updated == 0
+    assert stats.kept == 0

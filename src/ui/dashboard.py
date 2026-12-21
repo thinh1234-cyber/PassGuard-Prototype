@@ -99,6 +99,22 @@ def border_all(width=1, color=OUTLINE):
     return ft.border.all(width, color)
 
 
+def _is_mounted(control) -> bool:
+    """Return True if a Flet control is currently attached to a page."""
+    try:
+        return control is not None and control.page is not None
+    except Exception:
+        return False
+
+
+def _responsive_dialog_width(page, desktop_width: int) -> int:
+    """Clamp dialog width so it fits narrow mobile viewports (e.g. 360dp)."""
+    raw_width = getattr(page, "width", None) if page is not None else None
+    if isinstance(raw_width, (int, float)) and raw_width > 0:
+        return min(desktop_width, max(248, int(raw_width) - 80))
+    return desktop_width
+
+
 def border_only(**kwargs):
     if hasattr(ft, "Border"):
         return ft.Border(
@@ -260,7 +276,7 @@ class Dashboard(ft.Container):
         key = str(getattr(e, "key", "") or "").lower()
         ctrl = bool(getattr(e, "ctrl", False))
         if ctrl and key == "f":
-            if self._search_input is not None and getattr(self._search_input, "page", None):
+            if _is_mounted(self._search_input):
                 try:
                     self._search_input.focus()
                 except Exception:
@@ -426,7 +442,8 @@ class Dashboard(ft.Container):
         page = self.get_page()
         if not page:
             return
-        is_mobile = page.width < 820
+        raw_w = getattr(page, "width", None)
+        is_mobile = bool(isinstance(raw_w, (int, float)) and raw_w < 820)
         if self._layout_initialized and not force and self.is_mobile == is_mobile:
             return
         self.is_mobile = is_mobile
@@ -458,12 +475,12 @@ class Dashboard(ft.Container):
 
         async def _restore():
             await asyncio.sleep(0.05)
-            if list_offset > 0 and list_col is not None and getattr(list_col, "page", None) is not None:
+            if list_offset > 0 and _is_mounted(list_col):
                 try:
                     await list_col.scroll_to(offset=list_offset, duration=0)
                 except Exception:
                     pass
-            if group_offset > 0 and group_row is not None and getattr(group_row, "page", None) is not None:
+            if group_offset > 0 and _is_mounted(group_row):
                 try:
                     await group_row.scroll_to(offset=group_offset, duration=0)
                 except Exception:
@@ -489,7 +506,7 @@ class Dashboard(ft.Container):
         badge = self._dirty_badge_control
         if badge is not None and not badge.visible:
             badge.visible = True
-            if getattr(badge, "page", None):
+            if _is_mounted(badge):
                 badge.update()
 
     def revert_dirty_entry(self):
@@ -603,46 +620,87 @@ class Dashboard(ft.Container):
         self.selected_group_id = group_id or ""
         self.refresh()
 
-    def create_group(self, name: str, icon_key: str, color: str):
+    def create_group(self, name: str, icon_key: str, color: str, *, on_done=None):
         self.record_activity()
-        self.vault.groups.append(VaultGroup(name=name, icon_key=icon_key, color=color))
-        self.on_save(self.vault)
-        self.refresh()
-        self.show_snack(f"Created group '{name}'.", bgcolor=SUCCESS)
 
-    def update_group(self, group_id: str, name: str, icon_key: str, color: str):
+        def do_create():
+            self.vault.groups.append(VaultGroup(name=name, icon_key=icon_key, color=color))
+            self.on_save(self.vault)
+            self.refresh()
+            if on_done:
+                on_done()
+            self.show_snack(f"Created group '{name}'.", bgcolor=SUCCESS)
+
+        if self.is_dirty:
+            self.guard_dirty(do_create)
+        else:
+            do_create()
+
+    def update_group(self, group_id: str, name: str, icon_key: str, color: str, *, on_done=None):
         self.record_activity()
-        for group in self.vault.groups:
-            if group.id == group_id:
-                group.name = name
-                group.icon_key = icon_key
-                group.color = color
-                break
-        self.on_save(self.vault)
-        self.refresh()
 
-    def move_group(self, group_id: str, direction: int):
+        def do_update():
+            for group in self.vault.groups:
+                if group.id == group_id:
+                    group.name = name
+                    group.icon_key = icon_key
+                    group.color = color
+                    break
+            self.on_save(self.vault)
+            self.refresh()
+            if on_done:
+                on_done()
+
+        if self.is_dirty:
+            self.guard_dirty(do_update)
+        else:
+            do_update()
+
+    def move_group(self, group_id: str, direction: int, *, on_done=None):
         self.record_activity()
         groups = self.vault.groups
         idx = next((i for i, g in enumerate(groups) if g.id == group_id), -1)
         target = idx + direction
         if idx < 0 or target < 0 or target >= len(groups):
             return
-        groups[idx], groups[target] = groups[target], groups[idx]
-        self.on_save(self.vault)
-        self.refresh()
 
-    def delete_group(self, group_id: str):
+        def do_move():
+            current_groups = self.vault.groups
+            cur_idx = next((i for i, g in enumerate(current_groups) if g.id == group_id), -1)
+            cur_target = cur_idx + direction
+            if cur_idx < 0 or cur_target < 0 or cur_target >= len(current_groups):
+                return
+            current_groups[cur_idx], current_groups[cur_target] = current_groups[cur_target], current_groups[cur_idx]
+            self.on_save(self.vault)
+            self.refresh()
+            if on_done:
+                on_done()
+
+        if self.is_dirty:
+            self.guard_dirty(do_move)
+        else:
+            do_move()
+
+    def delete_group(self, group_id: str, *, on_done=None):
         self.record_activity()
-        self.vault.groups = [g for g in self.vault.groups if g.id != group_id]
-        for entry in self.vault.entries:
-            if entry.group_id == group_id:
-                entry.group_id = ""
-        if self.selected_group_id == group_id:
-            self.selected_group_id = ""
-        self.on_save(self.vault)
-        self.refresh()
-        self.show_snack("Group deleted. Entries kept as ungrouped.", bgcolor=SUCCESS)
+
+        def do_delete():
+            self.vault.groups = [g for g in self.vault.groups if g.id != group_id]
+            for entry in self.vault.entries:
+                if entry.group_id == group_id:
+                    entry.group_id = ""
+            if self.selected_group_id == group_id:
+                self.selected_group_id = ""
+            self.on_save(self.vault)
+            self.refresh()
+            if on_done:
+                on_done()
+            self.show_snack("Group deleted. Entries kept as ungrouped.", bgcolor=SUCCESS)
+
+        if self.is_dirty:
+            self.guard_dirty(do_delete)
+        else:
+            do_delete()
 
     def open_new_group_dialog(self, _e=None):
         page = self.get_page()
@@ -671,12 +729,23 @@ class Dashboard(ft.Container):
         self.on_save(self.vault)
         self.refresh()
 
-    def assign_entry_group(self, entry, group_id: str):
+    def assign_entry_group(self, entry, group_id: str, *, on_done=None):
         self.record_activity()
-        entry.group_id = group_id or ""
-        entry.updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        self.on_save(self.vault)
-        self.refresh()
+
+        def do_assign():
+            if entry not in self.vault.entries:
+                return
+            entry.group_id = group_id or ""
+            entry.updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            self.on_save(self.vault)
+            self.refresh()
+            if on_done:
+                on_done()
+
+        if self.is_dirty:
+            self.guard_dirty(do_assign)
+        else:
+            do_assign()
 
     def handle_entry_drop_on_group(self, e, target_group_id: str):
         page = self.get_page()
@@ -695,13 +764,17 @@ class Dashboard(ft.Container):
         new_gid = "" if target_group_id == UNGROUPED_FILTER else target_group_id
         if entry.group_id == new_gid:
             return
-        self.assign_entry_group(entry, new_gid)
         if new_gid:
             grp = next((g for g in self.vault.groups if g.id == new_gid), None)
             dest = grp.name if grp else "group"
         else:
             dest = "Ungrouped"
-        self.show_snack(f"Moved '{entry.title or 'Untitled'}' to {dest}.", bgcolor=SUCCESS)
+        title = entry.title or "Untitled"
+        self.assign_entry_group(
+            entry,
+            new_gid,
+            on_done=lambda: self.show_snack(f"Moved '{title}' to {dest}.", bgcolor=SUCCESS),
+        )
 
     def toggle_group_sections(self, _e=None):
         self.record_activity()
@@ -776,8 +849,12 @@ class Dashboard(ft.Container):
         dialog = ft.AlertDialog(
             modal=False,
             bgcolor=SURFACE,
+            inset_padding=padding_symmetric(horizontal=16, vertical=16),
             title=ft.Text(f"Copy password — {entry.title or 'Untitled'}", color=TEXT, size=16),
-            content=ft.Container(width=340, content=ft.Column(rows, tight=True, spacing=2)),
+            content=ft.Container(
+                width=_responsive_dialog_width(self.get_page(), 340),
+                content=ft.Column(rows, tight=True, spacing=2),
+            ),
             actions=[ft.TextButton("Cancel", on_click=lambda e: self.close_dialog(dialog))],
             actions_alignment=ft.MainAxisAlignment.END,
         )
@@ -837,6 +914,7 @@ class Dashboard(ft.Container):
             show_dialog=self.show_dialog,
             close_dialog=self.close_dialog,
             on_select_entry=self.select_entry,
+            page=self.get_page(),
         )
 
     def open_generator(self, e=None):
@@ -866,7 +944,7 @@ class Dashboard(ft.Container):
             account.password = new_password
             password_field.value = new_password
             self.mark_dirty()
-            if getattr(password_field, "page", None):
+            if _is_mounted(password_field):
                 password_field.update()
             self.show_snack("Password applied. Save changes to persist it.", bgcolor=SUCCESS)
 
@@ -1570,7 +1648,7 @@ class Dashboard(ft.Container):
 
     def _update_entry_list_only(self):
         list_view = self._entry_list_view
-        if list_view is not None and getattr(list_view, "page", None):
+        if _is_mounted(list_view):
             inner_col = getattr(list_view, "content", None)
             if isinstance(inner_col, ft.Column):
                 inner_col.controls = self._entry_list_controls()
@@ -1931,7 +2009,7 @@ class Dashboard(ft.Container):
             account.password = password
             password_field.value = password
             self.mark_dirty()
-            if getattr(password_field, "page", None):
+            if _is_mounted(password_field):
                 password_field.update()
             self.show_snack("Password generated. Save changes to persist it.", bgcolor=SUCCESS)
 
@@ -2028,6 +2106,7 @@ class Dashboard(ft.Container):
                 show_dialog=self.show_dialog,
                 close_dialog=self.close_dialog,
                 on_submit=submit_password_change,
+                page=self.get_page(),
             )
 
         pin_enabled = bool(self.pin_store and self.pin_store.exists())
@@ -2050,6 +2129,7 @@ class Dashboard(ft.Container):
                 close_dialog=self.close_dialog,
                 on_save_pin=handle_save_pin,
                 is_mobile=self.is_mobile,
+                page=self.get_page(),
             )
 
         def handle_remove_pin(_e=None):
@@ -2294,7 +2374,7 @@ class Dashboard(ft.Container):
             if asset is None or is_updating[0]:
                 return
             is_updating[0] = True
-            close_btn.text = "Cancel"
+            close_btn.content = "Cancel"
             for btn in action_buttons:
                 btn.disabled = True
             update_ui(progress_value=None, status="Preparing update...", show_progress=True)
@@ -2394,7 +2474,7 @@ class Dashboard(ft.Container):
                 self.show_snack(f"Update failed: {ex}", bgcolor=ERROR)
             finally:
                 is_updating[0] = False
-                close_btn.text = "Close"
+                close_btn.content = "Close"
                 for btn in action_buttons:
                     btn.disabled = False
                 page = self.get_page()
@@ -2443,9 +2523,10 @@ class Dashboard(ft.Container):
 
         dialog = ft.AlertDialog(
             modal=False,
+            inset_padding=padding_symmetric(horizontal=16, vertical=16),
             title=ft.Text("Update Check"),
             content=ft.Container(
-                width=420,
+                width=_responsive_dialog_width(self.get_page(), 420),
                 content=ft.Column(
                     [
                         ft.Text(message, selectable=True),
@@ -2514,12 +2595,19 @@ class Dashboard(ft.Container):
 
     async def choose_export_folder(self, e):
         picker = self.export_folder_picker if self.uses_legacy_file_picker() else ft.FilePicker()
-        result = await self.maybe_await(
-            picker.get_directory_path(
-                dialog_title="Choose Export Folder",
-                initial_directory=self.export_dir or default_export_dir(),
-            )
-        )
+        kwargs = {"dialog_title": "Choose Export Folder"}
+        candidate = (self.export_dir or default_export_dir() or "").strip()
+        if candidate:
+            normalized = os.path.normpath(candidate)
+            if os.path.isdir(normalized):
+                kwargs["initial_directory"] = normalized
+        try:
+            result = await self.maybe_await(picker.get_directory_path(**kwargs))
+        except Exception:
+            if "initial_directory" not in kwargs:
+                raise
+            kwargs.pop("initial_directory", None)
+            result = await self.maybe_await(picker.get_directory_path(**kwargs))
         if result is not None:
             self.export_folder_result(result)
 
@@ -2544,7 +2632,11 @@ class Dashboard(ft.Container):
         if self.is_android():
             kwargs["src_bytes"] = vault_payload
         else:
-            kwargs["initial_directory"] = self.export_dir
+            candidate = (self.export_dir or "").strip()
+            if candidate:
+                normalized = os.path.normpath(candidate)
+                if os.path.isdir(normalized):
+                    kwargs["initial_directory"] = normalized
 
         picker = self.export_picker if self.uses_legacy_file_picker() else ft.FilePicker()
         try:
@@ -2552,6 +2644,17 @@ class Dashboard(ft.Container):
         except TypeError:
             kwargs.pop("src_bytes", None)
             kwargs.pop("file_type", None)
+            try:
+                result = await self.maybe_await(picker.save_file(**kwargs))
+            except Exception:
+                if "initial_directory" not in kwargs:
+                    raise
+                kwargs.pop("initial_directory", None)
+                result = await self.maybe_await(picker.save_file(**kwargs))
+        except Exception:
+            if "initial_directory" not in kwargs:
+                raise
+            kwargs.pop("initial_directory", None)
             result = await self.maybe_await(picker.save_file(**kwargs))
 
         if self.is_android() and result is not None:
@@ -2621,7 +2724,8 @@ class Dashboard(ft.Container):
             self.export_dir = path
             if self.export_path_field:
                 self.export_path_field.value = path
-                self.export_path_field.update()
+                if _is_mounted(self.export_path_field):
+                    self.export_path_field.update()
 
     def import_result(self, e):
         files = e if isinstance(e, list) else getattr(e, "files", None)
@@ -2636,7 +2740,8 @@ class Dashboard(ft.Container):
 
     def open_lan_transfer(self, e=None):
         self.record_activity()
-        if not self.page:
+        page = self.get_page()
+        if not page:
             return
 
         def handle_received_payload(payload: bytes) -> None:
@@ -2645,7 +2750,7 @@ class Dashboard(ft.Container):
             self.open_import_password_dialog()
 
         open_lan_transfer_dialog(
-            self.page,
+            page,
             vault_filepath=self.vault_filepath,
             tokens=self.tokens,
             initial_mode="receive" if self.is_mobile else "send",
@@ -2706,8 +2811,11 @@ class Dashboard(ft.Container):
                 action_btn.content = label_txt
             elif hasattr(action_btn, "text"):
                 action_btn.text = label_txt
-            if getattr(dialog, "page", None) is not None:
-                dialog.update()
+            try:
+                if dialog.page is not None:
+                    dialog.update()
+            except Exception:
+                pass
 
         def set_merge(value: bool):
             import_mode["merge"] = value
@@ -2762,6 +2870,14 @@ class Dashboard(ft.Container):
                 self.close_dialog(dialog)
                 if imported_vault is not None:
                     self.vault = imported_vault
+                    if not is_merge:
+                        self.selected_group_id = ""
+                    elif (
+                        self.selected_group_id
+                        and self.selected_group_id != UNGROUPED_FILTER
+                        and self.selected_group_id not in {g.id for g in self.vault.groups}
+                    ):
+                        self.selected_group_id = ""
                 self.capture_entry_snapshot(None)
                 self.is_dirty = False
                 self.show_settings = False
@@ -2780,10 +2896,11 @@ class Dashboard(ft.Container):
             modal=True,
             scrollable=True,
             bgcolor=self.tokens.surface,
+            inset_padding=padding_symmetric(horizontal=16, vertical=16),
             shape=ft.RoundedRectangleBorder(radius=14),
             title=ft.Text("Import Vault", weight=ft.FontWeight.BOLD, color=TEXT),
             content=ft.Container(
-                width=300 if self.is_mobile else 340,
+                width=_responsive_dialog_width(self.get_page(), 300 if self.is_mobile else 340),
                 content=ft.Column(
                     [
                         ft.Row([merge_pill, replace_pill], spacing=8),
@@ -2802,7 +2919,10 @@ class Dashboard(ft.Container):
         )
         refresh_mode_pills()
         self.show_dialog(dialog)
-        password_field.focus()
+        try:
+            password_field.focus()
+        except Exception:
+            pass
 
     def select_entry(self, entry):
         self.record_activity()
@@ -2953,6 +3073,7 @@ class Dashboard(ft.Container):
             on_restore=self.restore_from_trash,
             on_delete_forever=self.delete_permanently,
             on_empty_trash=self.empty_trash,
+            page=self.get_page(),
         )
 
     def add_account(self, entry):

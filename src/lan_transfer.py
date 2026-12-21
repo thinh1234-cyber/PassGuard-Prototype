@@ -33,6 +33,7 @@ DEFAULT_TRANSFER_PORT = 53319
 PROTO_VERSION = 1
 MAX_PAYLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
 MAX_PIN_ATTEMPTS = 5
+MAX_PENDING_OFFERS = 1
 PEER_TTL_SECONDS = 6.0
 APPROVAL_TIMEOUT_SECONDS = 90.0
 APP_TAG = "passguard-lan"
@@ -120,7 +121,7 @@ def parse_pairing_uri(raw: str) -> tuple[str, int, str, str] | None:
     port_raw = (qs.get("p") or [str(DEFAULT_TRANSFER_PORT)])[0].strip()
     pin = (qs.get("pin") or [""])[0].strip()
     name = (qs.get("n") or [""])[0].strip()[:32]
-    if not host:
+    if not host or any(ch.isspace() or ch in "/\\@?#" for ch in host):
         return None
     try:
         port = int(port_raw)
@@ -182,6 +183,8 @@ def _is_valid_sha256(payload: bytes, expected_hex: str) -> bool:
 
 def _make_handler(receiver: "LanTransferReceiver"):
     class TransferHandler(BaseHTTPRequestHandler):
+        timeout = 15
+
         def log_message(self, format: str, *args) -> None:  # noqa: A002
             return  # Keep stdout/stderr clean
 
@@ -246,7 +249,10 @@ def _make_handler(receiver: "LanTransferReceiver"):
                     self._send_json(413, {"error": "Vault payload exceeds 10 MB limit."})
                     return
 
-                requester_name = (self.headers.get("X-PassGuard-Device") or "Unknown device").strip()[:48]
+                requester_name = (
+                    urllib.parse.unquote(self.headers.get("X-PassGuard-Device") or "Unknown device").strip()[:48]
+                    or "Unknown device"
+                )
                 requester_ip = self.client_address[0] if self.client_address else ""
                 sha256_hex = hashlib.sha256(vault_bytes).hexdigest()
                 offer = IncomingTransfer(
@@ -257,7 +263,9 @@ def _make_handler(receiver: "LanTransferReceiver"):
                     sha256=sha256_hex,
                     direction="pull",
                 )
-                receiver.register_offer(offer)
+                if not receiver.register_offer(offer):
+                    self._send_json(503, {"error": "Host is busy with another transfer request."})
+                    return
                 decided = offer.decision_event.wait(timeout=APPROVAL_TIMEOUT_SECONDS)
                 if not decided:
                     receiver.clear_offer(offer.transfer_id)
@@ -317,7 +325,14 @@ def _make_handler(receiver: "LanTransferReceiver"):
                 self._send_json(413, {"error": "Vault payload exceeds 10 MB limit."})
                 return
 
-            payload = self.rfile.read(content_length)
+            try:
+                payload = self.rfile.read(content_length)
+            except (socket.timeout, TimeoutError):
+                self._send_json(408, {"error": "Upload timed out."})
+                return
+            except OSError:
+                self._send_json(400, {"error": "Incomplete upload."})
+                return
             if len(payload) != content_length:
                 self._send_json(400, {"error": "Incomplete upload."})
                 return
@@ -327,7 +342,10 @@ def _make_handler(receiver: "LanTransferReceiver"):
                 self._send_json(400, {"error": "Checksum mismatch. Please try again."})
                 return
 
-            sender_name = (self.headers.get("X-PassGuard-Device") or "Unknown device").strip()[:48]
+            sender_name = (
+                urllib.parse.unquote(self.headers.get("X-PassGuard-Device") or "Unknown device").strip()[:48]
+                or "Unknown device"
+            )
             sender_ip = self.client_address[0] if self.client_address else ""
             offer = IncomingTransfer(
                 transfer_id=secrets.token_hex(8),
@@ -336,7 +354,9 @@ def _make_handler(receiver: "LanTransferReceiver"):
                 payload=payload,
                 sha256=hashlib.sha256(payload).hexdigest(),
             )
-            receiver.register_offer(offer)
+            if not receiver.register_offer(offer):
+                self._send_json(503, {"error": "Host is busy with another transfer request."})
+                return
 
             decided = offer.decision_event.wait(timeout=APPROVAL_TIMEOUT_SECONDS)
             if not decided:
@@ -396,7 +416,7 @@ class LanTransferReceiver:
             return b""
         try:
             with open(path, "rb") as fh:
-                return fh.read()
+                return fh.read(MAX_PAYLOAD_BYTES + 1)
         except OSError:
             return b""
 
@@ -417,11 +437,18 @@ class LanTransferReceiver:
             self._pin_failures += 1
             return False
 
-    def register_offer(self, offer: IncomingTransfer) -> None:
+    def register_offer(self, offer: IncomingTransfer) -> bool:
         with self._lock:
+            if len(self._pending_offers) >= MAX_PENDING_OFFERS:
+                return False
             self._pending_offers[offer.transfer_id] = offer
         if self.on_offer:
-            self.on_offer(offer)
+            try:
+                self.on_offer(offer)
+            except Exception:
+                self.clear_offer(offer.transfer_id)
+                raise
+        return True
 
     def clear_offer(self, transfer_id: str) -> None:
         with self._lock:
@@ -509,6 +536,8 @@ class LanTransferReceiver:
                 try:
                     msg = json.loads(data.decode("utf-8"))
                 except (UnicodeDecodeError, json.JSONDecodeError):
+                    continue
+                if not isinstance(msg, dict):
                     continue
                 if msg.get("app") == APP_TAG and msg.get("mode") == "probe":
                     try:
@@ -623,10 +652,15 @@ class LanPeerDiscovery:
                     msg = json.loads(data.decode("utf-8"))
                 except (UnicodeDecodeError, json.JSONDecodeError):
                     continue
+                if not isinstance(msg, dict):
+                    continue
                 if msg.get("app") != APP_TAG or msg.get("mode") != "receive":
                     continue
                 device_id = str(msg.get("id") or "").strip()
-                port = int(msg.get("port") or 0)
+                try:
+                    port = int(msg.get("port") or 0)
+                except (ValueError, TypeError):
+                    continue
                 if not device_id or not (1 <= port <= 65535):
                     continue
                 peer = LanPeer(
@@ -665,7 +699,9 @@ def ping_receiver(host: str, port: int, *, timeout: float = 4.0) -> dict:
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
-            return json.loads(raw) if raw else {}
+            data = json.loads(raw) if raw else {}
+    except (http.client.HTTPException, json.JSONDecodeError) as exc:
+        raise RuntimeError("Target did not respond as a PassGuard LAN host.") from exc
     except socket.timeout as exc:
         raise RuntimeError(
             f"Connection to {host}:{port} timed out. Check Windows Firewall (Private network) or Wi-Fi AP isolation."
@@ -681,6 +717,9 @@ def ping_receiver(host: str, port: int, *, timeout: float = 4.0) -> dict:
         raise RuntimeError(f"Could not reach {host}:{port} on Wi-Fi ({reason or exc}).") from exc
     except OSError as exc:
         raise RuntimeError(f"Could not reach {host}:{port} on Wi-Fi ({exc}).") from exc
+    if raw and (not isinstance(data, dict) or data.get("app") != APP_TAG):
+        raise RuntimeError("Target did not respond as a PassGuard LAN host.")
+    return data
 
 
 def send_vault_payload(
@@ -715,7 +754,7 @@ def send_vault_payload(
             "Content-Type": "application/octet-stream",
             "Content-Length": str(len(payload)),
             "X-PassGuard-Pin": clean_pin,
-            "X-PassGuard-Device": (sender_name or get_device_name())[:32],
+            "X-PassGuard-Device": urllib.parse.quote((sender_name or get_device_name())[:32], safe=""),
             "X-PassGuard-Sha256": sha256_hex,
         },
     )
@@ -757,7 +796,7 @@ def pull_vault_payload(
         method="GET",
         headers={
             "X-PassGuard-Pin": clean_pin,
-            "X-PassGuard-Device": (requester_name or get_device_name())[:32],
+            "X-PassGuard-Device": urllib.parse.quote((requester_name or get_device_name())[:32], safe=""),
         },
     )
     try:

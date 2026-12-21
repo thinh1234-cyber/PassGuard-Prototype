@@ -9,6 +9,8 @@ from src.update_checker import (
     check_for_update_auto,
     check_for_update_from_github_api,
     compare_versions,
+    fetch_json,
+    fetch_text,
     git_remote_url,
     github_latest_release_api_url,
     github_release_api_url,
@@ -31,7 +33,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_app_version_metadata_is_defined():
-    assert APP_VERSION == "3.8.0"
+    assert APP_VERSION == "3.8.1"
     assert APP_METADATA["name"] == "PassGuard Prototype"
     assert APP_METADATA["repository"] == "thinh1234-cyber/PassGuard-Prototype"
     assert APP_METADATA["git_remote_url"] == "https://github.com/thinh1234-cyber/PassGuard-Prototype.git"
@@ -124,8 +126,8 @@ def test_android_installer_extension_and_jni_override_configured():
 
 
 def test_is_newer_version_uses_current_version_default():
-    assert is_newer_version("3.8.1") is True
-    assert is_newer_version("3.8.0") is False
+    assert is_newer_version("3.8.2") is True
+    assert is_newer_version("3.8.1") is False
 
 
 def test_github_release_urls_use_project_repository():
@@ -311,3 +313,79 @@ def test_parse_sha256sums_rejects_invalid_lines():
 def test_normalize_sha256_rejects_invalid_digest():
     with pytest.raises(ValueError, match="Invalid SHA256 digest"):
         normalize_sha256("abc")
+
+
+def test_fetch_text_and_json_reject_non_https_urls():
+    with pytest.raises(ValueError, match="Only https URLs are allowed"):
+        fetch_text("http://example.invalid/file.txt")
+    with pytest.raises(ValueError, match="Only https URLs are allowed"):
+        fetch_json("http://example.invalid/data.json")
+
+
+def test_fetch_text_and_json_reject_oversized_response(monkeypatch):
+    class FakeHeaders:
+        def get_content_charset(self, default="utf-8"):
+            return "utf-8"
+
+    class FakeResponse:
+        headers = FakeHeaders()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def geturl(self):
+            return "https://example.invalid/file.txt"
+
+        def read(self, size=-1):
+            return b"0123456789"[:size]
+
+    class FakeOpener:
+        def open(self, *args, **kwargs):
+            return FakeResponse()
+
+    monkeypatch.setattr("src.update_checker.build_opener", lambda *args, **kwargs: FakeOpener())
+
+    with pytest.raises(ValueError, match="maximum allowed size"):
+        fetch_text("https://example.invalid/file.txt", max_bytes=5)
+    with pytest.raises(ValueError, match="maximum allowed size"):
+        fetch_json("https://example.invalid/data.json", max_bytes=5)
+
+
+def test_fetch_text_falls_back_to_utf8_on_unknown_charset(monkeypatch):
+    class FakeHeaders:
+        def get_content_charset(self, default="utf-8"):
+            return "definitely-not-a-charset"
+
+    class FakeResponse:
+        headers = FakeHeaders()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def geturl(self):
+            return "https://example.invalid/file.txt"
+
+        def read(self, size=-1):
+            return b"hello"
+
+    class FakeOpener:
+        def open(self, *args, **kwargs):
+            return FakeResponse()
+
+    monkeypatch.setattr("src.update_checker.build_opener", lambda *args, **kwargs: FakeOpener())
+
+    assert fetch_text("https://example.invalid/file.txt") == "hello"
+
+
+def test_https_only_redirect_handler_rejects_downgrade():
+    from src.update_checker import _HttpsOnlyRedirectHandler
+
+    handler = _HttpsOnlyRedirectHandler()
+    with pytest.raises(ValueError, match="Only https redirect URLs are allowed"):
+        handler.redirect_request(None, None, 302, "Found", {}, "http://example.invalid/downgrade")

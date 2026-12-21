@@ -66,8 +66,8 @@ class PinStore:
             return 0
         try:
             data = self._read_envelope()
-            failed = int(data.get("failed_attempts", 0))
-            limit = int(data.get("max_attempts", self.max_attempts))
+            failed = max(0, int(data.get("failed_attempts", 0)))
+            limit = min(max(1, int(data.get("max_attempts", self.max_attempts))), self.max_attempts)
             return max(0, limit - failed)
         except Exception:
             return 0
@@ -96,12 +96,11 @@ class PinStore:
         try:
             envelope = self._read_envelope()
             wrapped = base64.b64decode(envelope["wrapped_master_password"].encode("ascii"))
+            failed = max(0, int(envelope.get("failed_attempts", 0)))
+            limit = min(max(1, int(envelope.get("max_attempts", self.max_attempts))), self.max_attempts)
         except Exception as ex:
             self.clear()
             raise ValueError("Quick PIN file was corrupted and removed. Please use your master password.") from ex
-
-        failed = int(envelope.get("failed_attempts", 0))
-        limit = int(envelope.get("max_attempts", self.max_attempts))
 
         try:
             master_password = self.crypto.decrypt(wrapped, pin).decode("utf-8")

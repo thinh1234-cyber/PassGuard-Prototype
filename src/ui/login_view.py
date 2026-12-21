@@ -470,17 +470,17 @@ def build_login_view(
         if is_pin_mode:
             if mode == "pin_unlock":
                 subtitle_label.value = "Enter your PIN"
-                secondary_link.text = "Use master password"
+                secondary_link.content = "Use master password"
                 secondary_link.on_click = switch_to_password
                 secondary_link.visible = not show_numpad
             elif mode == "pin_create":
                 subtitle_label.value = f"Create a {PIN_LENGTH}-digit PIN"
-                secondary_link.text = "Skip for now"
+                secondary_link.content = "Skip for now"
                 secondary_link.on_click = skip_pin_setup
                 secondary_link.visible = True
             else:
                 subtitle_label.value = "Confirm your PIN"
-                secondary_link.text = "Start over"
+                secondary_link.content = "Start over"
                 secondary_link.on_click = lambda e: (
                     state.__setitem__("pin", ""),
                     state.__setitem__("pending_pin", ""),
@@ -513,7 +513,7 @@ def build_login_view(
             else:
                 subtitle_label.value = "Enter master password"
                 primary_btn.content = "Unlock"
-                secondary_link.text = "Use Quick PIN"
+                secondary_link.content = "Use Quick PIN"
                 secondary_link.on_click = switch_to_pin
                 secondary_link.visible = pin_store.exists()
 
@@ -534,9 +534,15 @@ def build_login_view(
                     ft.Row([secondary_link], alignment=ft.MainAxisAlignment.CENTER)
                 )
 
+        def _card_width(target: int) -> int:
+            page_width = getattr(page, "width", None)
+            if isinstance(page_width, (int, float)) and page_width > 0:
+                return min(target, max(260, int(page_width) - 40))
+            return target
+
         if show_numpad and is_pin_mode:
             container = ft.Container(
-                width=340,
+                width=_card_width(340),
                 padding=padding_symmetric(horizontal=16, vertical=20),
                 content=ft.Column(
                     body_controls,
@@ -547,7 +553,7 @@ def build_login_view(
             )
         else:
             container = ft.Container(
-                width=380,
+                width=_card_width(380),
                 padding=32,
                 border_radius=18,
                 bgcolor=tokens.surface,

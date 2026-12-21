@@ -41,16 +41,20 @@ def _parse_iso_timestamp(value: str) -> datetime | None:
     return dt
 
 
+def _entry_effective_timestamp(entry: Entry) -> datetime | None:
+    return _parse_iso_timestamp(entry.deleted_at or entry.updated_at)
+
+
+def _is_timestamp_strictly_newer(candidate: datetime | None, baseline: datetime | None) -> bool:
+    if candidate is not None and baseline is not None:
+        return candidate > baseline
+    return candidate is not None and baseline is None
+
+
 def _is_incoming_newer(current_entry: Entry, incoming_entry: Entry) -> bool:
     cur_dt = _parse_iso_timestamp(current_entry.updated_at)
     inc_dt = _parse_iso_timestamp(incoming_entry.updated_at)
-    if cur_dt is not None and inc_dt is not None:
-        return inc_dt > cur_dt
-    if inc_dt is not None and cur_dt is None:
-        return True
-    if cur_dt is None and inc_dt is None:
-        return False
-    return False
+    return _is_timestamp_strictly_newer(inc_dt, cur_dt)
 
 
 def _merge_groups(
@@ -91,11 +95,7 @@ def merge_vaults(current: Vault, incoming: Vault) -> tuple[Vault, MergeStats]:
         entry.id: entry.model_copy(deep=True) for entry in current.entries
     }
     entry_order: list[str] = [entry.id for entry in current.entries]
-
-    added = 0
-    updated = 0
-    kept = 0
-    matched_ids: set[str] = set()
+    entry_outcome: dict[str, str] = {entry.id: "kept" for entry in current.entries}
 
     for inc_entry in incoming.entries:
         mapped_group_id = group_id_map.get(inc_entry.group_id, inc_entry.group_id) if inc_entry.group_id else ""
@@ -104,37 +104,53 @@ def merge_vaults(current: Vault, incoming: Vault) -> tuple[Vault, MergeStats]:
             copied.group_id = mapped_group_id
             merged_entries_by_id[copied.id] = copied
             entry_order.append(copied.id)
-            added += 1
+            entry_outcome[copied.id] = "added"
             continue
 
-        matched_ids.add(inc_entry.id)
         cur_entry = merged_entries_by_id[inc_entry.id]
         if _is_incoming_newer(cur_entry, inc_entry):
             copied = inc_entry.model_copy(deep=True)
             copied.group_id = mapped_group_id
             merged_entries_by_id[inc_entry.id] = copied
-            updated += 1
-        else:
-            kept += 1
+            entry_outcome[inc_entry.id] = "updated"
 
-    kept += sum(1 for eid in entry_order if eid not in matched_ids and eid in {e.id for e in current.entries})
-    merged_entries = [merged_entries_by_id[eid] for eid in entry_order]
-    active_ids = set(entry_order)
-
-    # Keep trash union for entries not currently active.
+    # Merge all trash candidates from both vaults, keeping the newest copy on duplicate id.
     merged_trash_by_id: dict[str, Entry] = {}
     for item in current.trash:
-        if item.id not in active_ids:
-            merged_trash_by_id[item.id] = item.model_copy(deep=True)
+        copied = item.model_copy(deep=True)
+        existing = merged_trash_by_id.get(copied.id)
+        if existing is None or _is_timestamp_strictly_newer(
+            _entry_effective_timestamp(copied),
+            _entry_effective_timestamp(existing),
+        ):
+            merged_trash_by_id[copied.id] = copied
     for item in incoming.trash:
-        if item.id in active_ids:
-            continue
         existing = merged_trash_by_id.get(item.id)
-        if existing is None or _is_incoming_newer(existing, item):
+        if existing is None or _is_timestamp_strictly_newer(
+            _entry_effective_timestamp(item),
+            _entry_effective_timestamp(existing),
+        ):
             copied = item.model_copy(deep=True)
             if copied.group_id:
                 copied.group_id = group_id_map.get(copied.group_id, copied.group_id)
             merged_trash_by_id[copied.id] = copied
+
+    # Resolve ids present in both active entries and trash: newer deletion wins over older active copy.
+    for eid in list(merged_entries_by_id):
+        if eid not in merged_trash_by_id:
+            continue
+        active_dt = _parse_iso_timestamp(merged_entries_by_id[eid].updated_at)
+        trash_dt = _entry_effective_timestamp(merged_trash_by_id[eid])
+        if _is_timestamp_strictly_newer(trash_dt, active_dt):
+            del merged_entries_by_id[eid]
+        else:
+            del merged_trash_by_id[eid]
+
+    final_entry_order = [eid for eid in entry_order if eid in merged_entries_by_id]
+    merged_entries = [merged_entries_by_id[eid] for eid in final_entry_order]
+    added = sum(1 for eid in final_entry_order if entry_outcome[eid] == "added")
+    updated = sum(1 for eid in final_entry_order if entry_outcome[eid] == "updated")
+    kept = sum(1 for eid in final_entry_order if entry_outcome[eid] == "kept")
 
     merged_vault = Vault(
         entries=merged_entries,

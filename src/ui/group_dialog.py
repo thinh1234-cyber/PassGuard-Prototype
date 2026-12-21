@@ -267,6 +267,13 @@ def open_manage_groups_dialog(
     content_width, is_compact = _dialog_content_width(page, desktop_width=420, min_width=240)
     body = ft.Column(spacing=6, tight=True, scroll=ft.ScrollMode.HIDDEN)
 
+    def _invoke_with_rebuild(cb: Callable, *args) -> None:
+        try:
+            cb(*args, on_done=rebuild)
+        except TypeError:
+            cb(*args)
+            rebuild()
+
     def count_entries_in(group_id: str) -> int:
         return sum(1 for entry in vault.entries if entry.group_id == group_id)
 
@@ -313,14 +320,14 @@ def open_manage_groups_dialog(
                     icon_or("ARROW_UPWARD_ROUNDED", ICONS.ARROW_UPWARD),
                     "Move up",
                     tokens.text,
-                    lambda _e, gid=group.id: (on_move_group(gid, -1), rebuild()),
+                    lambda _e, gid=group.id: _invoke_with_rebuild(on_move_group, gid, -1),
                     disabled=is_first,
                 )
                 move_down_btn = _compact_icon_btn(
                     icon_or("ARROW_DOWNWARD_ROUNDED", ICONS.ARROW_DOWNWARD),
                     "Move down",
                     tokens.text,
-                    lambda _e, gid=group.id: (on_move_group(gid, 1), rebuild()),
+                    lambda _e, gid=group.id: _invoke_with_rebuild(on_move_group, gid, 1),
                     disabled=is_last,
                 )
 
@@ -337,15 +344,14 @@ def open_manage_groups_dialog(
                                         page,
                                         tokens=tokens,
                                         group=g,
-                                        on_save=lambda name, icon_key, color, gid=g.id: (
-                                            on_update_group(gid, name, icon_key, color),
-                                            rebuild(),
+                                        on_save=lambda name, icon_key, color, gid=g.id: _invoke_with_rebuild(
+                                            on_update_group, gid, name, icon_key, color
                                         ),
                                     ),
                                 ),
                                 ft.PopupMenuItem(
                                     content="Delete group",
-                                    on_click=lambda _e, gid=group.id: (on_delete_group(gid), rebuild()),
+                                    on_click=lambda _e, gid=group.id: _invoke_with_rebuild(on_delete_group, gid),
                                 ),
                             ],
                             content=ft.Container(
@@ -373,9 +379,8 @@ def open_manage_groups_dialog(
                                 page,
                                 tokens=tokens,
                                 group=g,
-                                on_save=lambda name, icon_key, color, gid=g.id: (
-                                    on_update_group(gid, name, icon_key, color),
-                                    rebuild(),
+                                on_save=lambda name, icon_key, color, gid=g.id: _invoke_with_rebuild(
+                                    on_update_group, gid, name, icon_key, color
                                 ),
                             ),
                         ),
@@ -383,7 +388,7 @@ def open_manage_groups_dialog(
                             icon_or("DELETE_OUTLINE_ROUNDED", ICONS.DELETE),
                             "Delete group (keeps entries)",
                             tokens.danger,
-                            lambda _e, gid=group.id: (on_delete_group(gid), rebuild()),
+                            lambda _e, gid=group.id: _invoke_with_rebuild(on_delete_group, gid),
                         ),
                     ]
 
@@ -454,9 +459,8 @@ def open_manage_groups_dialog(
                     on_click=lambda _e: open_group_editor_dialog(
                         page,
                         tokens=tokens,
-                        on_save=lambda name, icon_key, color: (
-                            on_create_group(name, icon_key, color),
-                            rebuild(),
+                        on_save=lambda name, icon_key, color: _invoke_with_rebuild(
+                            on_create_group, name, icon_key, color
                         ),
                     ),
                 ),

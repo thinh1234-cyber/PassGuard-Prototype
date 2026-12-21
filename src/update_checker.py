@@ -14,6 +14,7 @@ import re
 import ssl
 import subprocess
 from typing import Any, Callable, Mapping
+from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 from src.version import APP_NAME, APP_VERSION, GIT_REMOTE_URL, GITHUB_OWNER, GITHUB_REPO
@@ -191,31 +192,65 @@ def build_ssl_context() -> ssl.SSLContext:
         return ssl.create_default_context()
 
 
-def fetch_text(url: str, timeout: float = 10.0) -> str:
-    """Fetch plain text from a URL. Kept separate so update checks stay opt-in."""
-    request = Request(
-        url,
-        headers={
-            "User-Agent": f"{APP_NAME}/{APP_VERSION}",
-        },
-    )
-    with urlopen(request, timeout=timeout, context=build_ssl_context()) as response:
+from urllib.parse import urlparse
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
+
+
+class _HttpsOnlyRedirectHandler(HTTPRedirectHandler):
+    """Reject HTTP downgrade redirects when fetching update metadata."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urlparse(newurl).scheme.lower() != "https":
+            raise ValueError(f"Only https redirect URLs are allowed: {newurl!r}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _fetch_https_text(
+    url: str,
+    headers: Mapping[str, str],
+    timeout: float,
+    max_bytes: int,
+) -> str:
+    if urlparse(url).scheme.lower() != "https":
+        raise ValueError(f"Only https URLs are allowed: {url!r}")
+    request = Request(url, headers=dict(headers))
+    opener = build_opener(HTTPSHandler(context=build_ssl_context()), _HttpsOnlyRedirectHandler())
+    with opener.open(request, timeout=timeout) as response:
+        final_url = response.geturl()
+        if final_url and urlparse(final_url).scheme.lower() != "https":
+            raise ValueError(f"Only https URLs are allowed: {final_url!r}")
+        payload = response.read(max_bytes + 1)
+        if len(payload) > max_bytes:
+            raise ValueError(f"Response exceeds maximum allowed size of {max_bytes} bytes")
         charset = response.headers.get_content_charset("utf-8")
-        return response.read().decode(charset)
+        try:
+            return payload.decode(charset)
+        except LookupError:
+            return payload.decode("utf-8")
 
 
-def fetch_json(url: str, timeout: float = 10.0) -> Any:
-    """Fetch JSON from a URL. Kept separate so update checks stay opt-in."""
-    request = Request(
+def fetch_text(url: str, timeout: float = 10.0, max_bytes: int = 5 * 1024 * 1024) -> str:
+    """Fetch plain text from an HTTPS URL. Kept separate so update checks stay opt-in."""
+    return _fetch_https_text(
+        url,
+        headers={"User-Agent": f"{APP_NAME}/{APP_VERSION}"},
+        timeout=timeout,
+        max_bytes=max_bytes,
+    )
+
+
+def fetch_json(url: str, timeout: float = 10.0, max_bytes: int = 5 * 1024 * 1024) -> Any:
+    """Fetch JSON from an HTTPS URL. Kept separate so update checks stay opt-in."""
+    text = _fetch_https_text(
         url,
         headers={
             "Accept": "application/vnd.github+json",
             "User-Agent": f"{APP_NAME}/{APP_VERSION}",
         },
+        timeout=timeout,
+        max_bytes=max_bytes,
     )
-    with urlopen(request, timeout=timeout, context=build_ssl_context()) as response:
-        charset = response.headers.get_content_charset("utf-8")
-        return json.loads(response.read().decode(charset))
+    return json.loads(text)
 
 
 def load_latest_release(

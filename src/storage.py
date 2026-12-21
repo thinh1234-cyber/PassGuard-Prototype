@@ -41,14 +41,17 @@ class VaultStorage:
     def backup_paths(self):
         return [f"{self.filepath}.bak{i}" for i in range(1, 4)]
 
-    def _atomic_write(self, encrypted_payload: bytes):
-        parent_directory = os.path.dirname(os.path.abspath(self.filepath))
+    def _atomic_write_to(self, path: str, payload: bytes):
+        parent_directory = os.path.dirname(os.path.abspath(path))
         os.makedirs(parent_directory, exist_ok=True)
-        tmp_filepath = self.filepath + ".tmp"
+        tmp_filepath = path + ".tmp"
         with open(tmp_filepath, 'wb') as f:
-            f.write(encrypted_payload)
+            f.write(payload)
 
-        os.replace(tmp_filepath, self.filepath)
+        os.replace(tmp_filepath, path)
+
+    def _atomic_write(self, encrypted_payload: bytes):
+        self._atomic_write_to(self.filepath, encrypted_payload)
 
     def _load_from_file(self, filepath: str, password: str, allow_empty: bool = False) -> Vault:
         with open(filepath, 'rb') as f:
@@ -133,15 +136,28 @@ class VaultStorage:
             return Vault()
 
         try:
-            return self._load_from_file(self.filepath, password, allow_empty=True)
+            return self._load_from_file(self.filepath, password, allow_empty=not has_backup)
         except Exception as main_e:
             # Healing Mode Activation
             for bak_path in backup_paths:
                 if os.path.exists(bak_path):
                     try:
-                        recovered_vault = self._load_from_file(bak_path, password, allow_empty=True)
-                        # Heal the corrupted main file using the healthy backup
-                        shutil.copy(bak_path, self.filepath)
+                        with open(bak_path, "rb") as f:
+                            raw = f.read()
+                        if not raw:
+                            continue
+                        decrypted_data = self.crypto.decrypt(raw, password)
+                        recovered_vault = Vault.model_validate_json(decrypted_data.decode("utf-8"))
+                        # Preserve a non-empty displaced main file before healing it
+                        if os.path.exists(self.filepath) and os.path.getsize(self.filepath) > 0:
+                            try:
+                                with open(self.filepath, "rb") as f:
+                                    displaced = f.read()
+                                self._atomic_write_to(f"{self.filepath}.corrupt", displaced)
+                            except OSError:
+                                pass
+                        # Heal the corrupted main file atomically using the healthy backup
+                        self._atomic_write(raw)
                         return recovered_vault
                     except Exception:
                         pass

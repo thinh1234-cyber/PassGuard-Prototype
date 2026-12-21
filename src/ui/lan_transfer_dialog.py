@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 import threading
 from typing import Callable
@@ -216,6 +217,8 @@ def open_lan_transfer_dialog(
         close_dialog(dialog)
 
     def render_incoming(offer: IncomingTransfer) -> None:
+        if state["closed"]:
+            return
         is_pull = offer.direction == "pull"
 
         def resolve(accepted: bool) -> None:
@@ -225,6 +228,10 @@ def open_lan_transfer_dialog(
             resolved = receiver.resolve_offer(offer.transfer_id, accepted)
             incoming_holder.visible = False
             state["pending_offer"] = None
+            if resolved is None:
+                set_status("Request expired. Still hosting...")
+                _safe_update(dialog)
+                return
             if is_pull:
                 if accepted:
                     if on_notify:
@@ -430,6 +437,7 @@ def open_lan_transfer_dialog(
         state["sending"] = True
         send_btn.disabled = True
         pull_btn.disabled = True
+        switch_role_btn.disabled = True
         set_status(f"Sending to {host}:{port} — waiting for approval...")
 
         def worker() -> None:
@@ -447,6 +455,7 @@ def open_lan_transfer_dialog(
                     state["sending"] = False
                     send_btn.disabled = False
                     pull_btn.disabled = False
+                    switch_role_btn.disabled = False
                     if on_notify:
                         on_notify("Encrypted vault sent over Wi-Fi.", True)
                     handle_close()
@@ -459,6 +468,7 @@ def open_lan_transfer_dialog(
                     state["sending"] = False
                     send_btn.disabled = False
                     pull_btn.disabled = False
+                    switch_role_btn.disabled = False
                     set_status(err_msg, is_error=True)
                 _run_on_ui(page, _on_error)
 
@@ -481,6 +491,7 @@ def open_lan_transfer_dialog(
         state["sending"] = True
         send_btn.disabled = True
         pull_btn.disabled = True
+        switch_role_btn.disabled = True
         set_status(f"Requesting vault from {host}:{port} — tap Allow on host...")
 
         def worker() -> None:
@@ -497,6 +508,7 @@ def open_lan_transfer_dialog(
                     state["sending"] = False
                     send_btn.disabled = False
                     pull_btn.disabled = False
+                    switch_role_btn.disabled = False
                     handle_close()
                     on_payload_received(received_payload)
                 _run_on_ui(page, _on_success)
@@ -508,6 +520,7 @@ def open_lan_transfer_dialog(
                     state["sending"] = False
                     send_btn.disabled = False
                     pull_btn.disabled = False
+                    switch_role_btn.disabled = False
                     set_status(err_msg, is_error=True)
                 _run_on_ui(page, _on_error)
 
@@ -517,6 +530,8 @@ def open_lan_transfer_dialog(
     pull_btn.on_click = handle_pull_click
 
     def switch_mode(mode: str) -> None:
+        if state["sending"]:
+            return
         state["mode"] = mode
         is_receive = mode == "receive"
         receive_body.visible = is_receive
@@ -539,12 +554,44 @@ def open_lan_transfer_dialog(
         uri = str(state.get("pairing_uri") or "")
         if not uri:
             return
-        try:
+        clipboard_service = getattr(ft, "Clipboard", None)
+
+        async def _copy_async() -> None:
+            if clipboard_service is not None:
+                try:
+                    result = clipboard_service().set(uri)
+                    if inspect.isawaitable(result):
+                        await result
+                    set_status("Pairing link copied.")
+                    return
+                except Exception:
+                    pass
             if hasattr(page, "set_clipboard"):
+                try:
+                    result = page.set_clipboard(uri)
+                    if inspect.isawaitable(result):
+                        await result
+                    set_status("Pairing link copied.")
+                    return
+                except Exception:
+                    pass
+            set_status("Could not copy pairing link.", is_error=True)
+
+        if hasattr(page, "run_task"):
+            try:
+                page.run_task(_copy_async)
+                return
+            except Exception:
+                pass
+
+        if hasattr(page, "set_clipboard"):
+            try:
                 page.set_clipboard(uri)
                 set_status("Pairing link copied.")
-        except Exception:
-            set_status("Could not copy pairing link.", is_error=True)
+                return
+            except Exception:
+                pass
+        set_status("Could not copy pairing link.", is_error=True)
 
     receive_body.controls = [
         ft.Container(

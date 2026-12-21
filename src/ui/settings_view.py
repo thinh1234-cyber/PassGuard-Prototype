@@ -168,6 +168,13 @@ def _accent_swatches(
     return ft.Row(swatches, spacing=8, tight=True)
 
 
+def _dialog_width(page: ft.Page | None, desktop_width: int) -> int:
+    raw_width = getattr(page, "width", None) if page is not None else None
+    if isinstance(raw_width, (int, float)) and raw_width > 0:
+        return min(desktop_width, max(248, int(raw_width) - 80))
+    return desktop_width
+
+
 def _dialog_title(
     text: str,
     tokens: ThemeTokens,
@@ -202,6 +209,7 @@ def open_change_password_dialog(
     show_dialog: Callable[[ft.AlertDialog], None],
     close_dialog: Callable[[ft.AlertDialog], None],
     on_submit: Callable[[str, str, str], bool],
+    page: ft.Page | None = None,
 ) -> None:
     """Open modal dialog to change the vault master password (Cancel / X only)."""
     current_field = ft.TextField(
@@ -245,9 +253,10 @@ def open_change_password_dialog(
     dialog = ft.AlertDialog(
         modal=True,
         bgcolor=tokens.surface,
+        inset_padding=padding_symmetric(horizontal=16, vertical=16),
         title=_dialog_title("Change Master Password", tokens, _close, icon=ICONS.PASSWORD),
         content=ft.Container(
-            width=320,
+            width=_dialog_width(page, 320),
             content=ft.Column(
                 [
                     ft.Text(
@@ -285,6 +294,7 @@ def open_pin_setup_dialog(
     close_dialog: Callable[[ft.AlertDialog], None],
     on_save_pin: Callable[[str], bool],
     is_mobile: bool = False,
+    page: ft.Page | None = None,
 ) -> None:
     """Open modal 6-dot PIN dialog adapted to platform (matches login_view.py)."""
     anim = smooth_anim(130)
@@ -458,7 +468,7 @@ def open_pin_setup_dialog(
             tight=True,
             horizontal_alignment=ft.CrossAxisAlignment.CENTER,
         )
-        dialog_width = 280
+        dialog_width = _dialog_width(page, 310)
         extra_actions: list[ft.Control] = [
             ft.TextButton("Cancel", on_click=_close, style=ghost_button_style(tokens)),
         ]
@@ -499,7 +509,7 @@ def open_pin_setup_dialog(
             tight=True,
             horizontal_alignment=ft.CrossAxisAlignment.CENTER,
         )
-        dialog_width = 310
+        dialog_width = _dialog_width(page, 310)
         extra_actions = [
             ft.TextButton("Reset", on_click=lambda _e: _reset_to_create(), style=ghost_button_style(tokens, color=tokens.accent)),
             ft.TextButton("Cancel", on_click=_close, style=ghost_button_style(tokens)),
@@ -508,6 +518,7 @@ def open_pin_setup_dialog(
     dialog = ft.AlertDialog(
         modal=True,
         bgcolor=tokens.surface,
+        inset_padding=padding_symmetric(horizontal=16, vertical=16),
         title=_dialog_title(
             "Change Quick PIN" if pin_enabled else "Set Quick PIN",
             tokens,
@@ -548,6 +559,7 @@ def open_vault_health_dialog(
     show_dialog: Callable[[ft.AlertDialog], None],
     close_dialog: Callable[[ft.AlertDialog], None],
     on_select_entry: Callable[[Entry], None] | None = None,
+    page: ft.Page | None = None,
 ) -> ft.AlertDialog:
     """Open dismissible popup listing weak/empty or reused-password entries."""
     is_weak = filter_key == "weak"
@@ -631,13 +643,18 @@ def open_vault_health_dialog(
     dialog = ft.AlertDialog(
         modal=False,
         bgcolor=tokens.surface,
+        inset_padding=padding_symmetric(horizontal=16, vertical=16),
         title=_dialog_title(
             title_text,
             tokens,
             _close,
             icon=icon_or("WARNING_AMBER_ROUNDED", ICONS.WARNING),
         ),
-        content=ft.Container(width=360, height=min(360, max(120, len(entries) * 64 + 16)), content=body),
+        content=ft.Container(
+            width=_dialog_width(page, 360),
+            height=min(360, max(120, len(entries) * 64 + 16)),
+            content=body,
+        ),
         actions=[
             ft.TextButton("Close", on_click=_close, style=ghost_button_style(tokens)),
         ],
@@ -656,6 +673,7 @@ def open_trash_dialog(
     on_restore: Callable[[Entry], None],
     on_delete_forever: Callable[[Entry], None],
     on_empty_trash: Callable[[], None],
+    page: ft.Page | None = None,
 ) -> ft.AlertDialog:
     """Open dismissible Trash popup to restore or permanently delete entries."""
 
@@ -753,13 +771,18 @@ def open_trash_dialog(
     dialog = ft.AlertDialog(
         modal=False,
         bgcolor=tokens.surface,
+        inset_padding=padding_symmetric(horizontal=16, vertical=16),
         title=_dialog_title(
             f"Trash ({len(entries)})",
             tokens,
             _close,
             icon=icon_or("DELETE_OUTLINE", ICONS.DELETE_OUTLINE),
         ),
-        content=ft.Container(width=380, height=min(360, max(120, len(entries) * 64 + 16)), content=body),
+        content=ft.Container(
+            width=_dialog_width(page, 380),
+            height=min(360, max(120, len(entries) * 64 + 16)),
+            content=body,
+        ),
         actions=actions,
         actions_alignment=ft.MainAxisAlignment.SPACE_BETWEEN if entries else ft.MainAxisAlignment.END,
     )
@@ -970,22 +993,33 @@ def build_settings_view(
             ),
         )
 
-    vault_rows: list[ft.Control] = [
-        ft.Row(
+    health_chips_row = ft.Row(
+        [
+            _health_link(weak_count, "weak", "weak"),
+            _health_link(reused_count, "reused", "reused"),
+        ],
+        spacing=8,
+        tight=True,
+    )
+    vault_health_row: ft.Control = (
+        ft.Column(
+            [health_chips_row, verify_backups_btn],
+            spacing=8,
+            tight=True,
+            horizontal_alignment=ft.CrossAxisAlignment.START,
+        )
+        if is_mobile
+        else ft.Row(
             [
-                ft.Row(
-                    [
-                        _health_link(weak_count, "weak", "weak"),
-                        _health_link(reused_count, "reused", "reused"),
-                    ],
-                    spacing=8,
-                    tight=True,
-                ),
+                health_chips_row,
                 ft.Container(expand=True),
                 verify_backups_btn,
             ],
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
-        ),
+        )
+    )
+    vault_rows: list[ft.Control] = [
+        vault_health_row,
         ft.Text(
             _compact_summary_text(vault_summary),
             size=12,

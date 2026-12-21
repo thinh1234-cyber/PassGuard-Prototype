@@ -73,6 +73,61 @@ def test_load_recovers_from_backup_when_main_vault_is_missing(tmp_path):
     assert vault_path.read_bytes() == backup_path.read_bytes()
 
 
+def test_load_zero_byte_main_heals_from_backup_and_rejects_wrong_password(tmp_path):
+    vault_path = tmp_path / "vault.passguard"
+    storage = make_storage(vault_path)
+    vault = Vault(entries=[Entry(title="HealthyBak1")])
+
+    storage.save(vault, "master")
+    backup_path = tmp_path / "vault.passguard.bak1"
+    healthy_bytes = vault_path.read_bytes()
+    backup_path.write_bytes(healthy_bytes)
+    vault_path.write_bytes(b"")
+
+    with pytest.raises(ValueError):
+        storage.load("wrong-password")
+
+    loaded_vault = storage.load("master")
+    assert loaded_vault.entries[0].title == "HealthyBak1"
+    assert vault_path.read_bytes() == healthy_bytes
+
+
+def test_load_skips_zero_byte_bak1_and_heals_from_bak2(tmp_path):
+    vault_path = tmp_path / "vault.passguard"
+    storage = make_storage(vault_path)
+    vault = Vault(entries=[Entry(title="HealthyBak2")])
+
+    storage.save(vault, "master")
+    healthy_bytes = vault_path.read_bytes()
+    (tmp_path / "vault.passguard.bak1").write_bytes(b"")
+    (tmp_path / "vault.passguard.bak2").write_bytes(healthy_bytes)
+    vault_path.write_bytes(b"")
+
+    loaded_vault = storage.load("master")
+    assert loaded_vault.entries[0].title == "HealthyBak2"
+    assert vault_path.read_bytes() == healthy_bytes
+
+
+def test_healing_mode_preserves_non_empty_corrupt_main_vault(tmp_path):
+    vault_path = tmp_path / "vault.passguard"
+    storage = make_storage(vault_path)
+    vault = Vault(entries=[Entry(title="Healthy")])
+
+    storage.save(vault, "master")
+    healthy_bytes = vault_path.read_bytes()
+    (tmp_path / "vault.passguard.bak1").write_bytes(healthy_bytes)
+    corrupt_bytes = b"corrupted-vault-payload"
+    vault_path.write_bytes(corrupt_bytes)
+
+    loaded_vault = storage.load("master")
+    corrupt_path = tmp_path / "vault.passguard.corrupt"
+
+    assert loaded_vault.entries[0].title == "Healthy"
+    assert vault_path.read_bytes() == healthy_bytes
+    assert corrupt_path.exists()
+    assert corrupt_path.read_bytes() == corrupt_bytes
+
+
 def test_verify_backups_reports_valid_and_corrupt_backups(tmp_path):
     vault_path = tmp_path / "vault.passguard"
     storage = make_storage(vault_path)

@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from src.pin_store import MAX_PIN_ATTEMPTS, PinLockedOutError, PinStore, is_valid_pin
@@ -81,3 +83,42 @@ def test_clear_removes_pin_and_temp_file(tmp_path):
 
     assert store.exists() is False
     assert not tmp_file.exists()
+
+
+def test_corrupt_non_numeric_failed_attempts_clears_pin_file(tmp_path):
+    store = PinStore(tmp_path / "vault.passguard")
+    store.save_pin("123456", "MyStrongMasterPass!")
+    envelope = json.loads(store.filepath.read_text(encoding="utf-8"))
+    envelope["failed_attempts"] = "not-a-number"
+    store.filepath.write_text(json.dumps(envelope), encoding="utf-8")
+
+    assert store.attempts_remaining() == 0
+    with pytest.raises(ValueError, match="corrupted"):
+        store.unlock_with_pin("123456")
+    assert store.exists() is False
+
+
+def test_negative_failed_attempts_clamped_to_zero(tmp_path):
+    store = PinStore(tmp_path / "vault.passguard", max_attempts=5)
+    store.save_pin("123456", "MyStrongMasterPass!")
+    envelope = json.loads(store.filepath.read_text(encoding="utf-8"))
+    envelope["failed_attempts"] = -10
+    store.filepath.write_text(json.dumps(envelope), encoding="utf-8")
+
+    assert store.attempts_remaining() == 5
+    with pytest.raises(ValueError, match="4 attempt"):
+        store.unlock_with_pin("000000")
+    assert store.attempts_remaining() == 4
+
+
+def test_inflated_max_attempts_clamped_to_store_limit(tmp_path):
+    store = PinStore(tmp_path / "vault.passguard", max_attempts=5)
+    store.save_pin("123456", "MyStrongMasterPass!")
+    envelope = json.loads(store.filepath.read_text(encoding="utf-8"))
+    envelope["max_attempts"] = 999
+    store.filepath.write_text(json.dumps(envelope), encoding="utf-8")
+
+    assert store.attempts_remaining() == 5
+    with pytest.raises(ValueError, match="4 attempt"):
+        store.unlock_with_pin("000000")
+    assert store.attempts_remaining() == 4

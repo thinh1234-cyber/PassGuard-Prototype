@@ -2,7 +2,7 @@
 
 APP_NAME = "PassGuard Prototype"
 APP_ID = "passguard_prototype"
-APP_VERSION = "3.8.0"
+APP_VERSION = "3.8.1"
 
 GITHUB_OWNER = "thinh1234-cyber"
 GITHUB_REPO = "PassGuard-Prototype"
