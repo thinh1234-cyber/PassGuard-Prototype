@@ -267,6 +267,10 @@ def test_pairing_qr_svg_bytes_returns_valid_svg():
     assert isinstance(svg_bytes, bytes)
     assert b"<svg" in svg_bytes
     assert b"</svg>" in svg_bytes
+    assert b'viewBox="' in svg_bytes
+    assert b'<path fill="#0F172A"' in svg_bytes
+    assert b"stroke=" not in svg_bytes
+    assert b"qrline" not in svg_bytes
 
 
 class _FakeUdpSocket:

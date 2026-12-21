@@ -133,14 +133,45 @@ def parse_pairing_uri(raw: str) -> tuple[str, int, str, str] | None:
 
 
 def pairing_qr_svg_bytes(uri: str, *, dark: str = "#0F172A", light: str = "#FFFFFF", scale: int = 5) -> bytes:
-    """Generate crisp SVG QR code bytes using pure-Python segno (for Flet 1.0 ft.Image)."""
-    import io
+    """Generate crisp fill-based SVG QR code bytes using pure-Python segno.
+
+    Uses filled horizontal run paths (no stroke/transform) so Flutter's SVG
+    renderer displays solid square modules on both Windows and Android.
+    """
     import segno
 
+    border = 2
     qr = segno.make(uri, error="m")
-    buf = io.BytesIO()
-    qr.save(buf, kind="svg", scale=scale, border=2, dark=dark, light=light)
-    return buf.getvalue()
+    matrix = qr.matrix
+    matrix_size = len(matrix)
+    total = matrix_size + border * 2
+    px_size = total * max(1, int(scale))
+
+    commands: list[str] = []
+    for r, row in enumerate(matrix):
+        y = r + border
+        c = 0
+        while c < len(row):
+            if row[c]:
+                start = c
+                while c < len(row) and row[c]:
+                    c += 1
+                run_len = c - start
+                commands.append(f"M{start + border} {y}h{run_len}v1h-{run_len}z")
+            else:
+                c += 1
+
+    path_d = "".join(commands)
+    svg = (
+        f'<?xml version="1.0" encoding="utf-8"?>'
+        f'<svg xmlns="http://www.w3.org/2000/svg" '
+        f'width="{px_size}" height="{px_size}" '
+        f'viewBox="0 0 {total} {total}" shape-rendering="crispEdges">'
+        f'<rect width="{total}" height="{total}" fill="{light}"/>'
+        f'<path fill="{dark}" d="{path_d}"/>'
+        f'</svg>'
+    )
+    return svg.encode("utf-8")
 
 
 def parse_host_port(raw: str, default_port: int = DEFAULT_TRANSFER_PORT) -> tuple[str, int]:
